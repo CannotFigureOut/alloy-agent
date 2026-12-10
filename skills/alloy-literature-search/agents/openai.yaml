@@ -1,0 +1,3 @@
+interface:
+  display_name: "铝合金文献检索"
+  short_description: "检索本地中英文铝合金文献，输出排序原文、分数和出处，供调用模型分析"

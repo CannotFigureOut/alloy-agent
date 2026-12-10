@@ -1,0 +1,44 @@
+{
+  "repo": "Xenova/paraphrase-multilingual-MiniLM-L12-v2",
+  "revision": "b9e20f0c6dd7e5f88c72259765011e6a3a9196bc",
+  "original_model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+  "original_model_card": "https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+  "files": [
+    {
+      "path": "config.json",
+      "bytes": 673,
+      "sha256": "e9d24c4e2ce7bd1f984197b4f01338e791e023de888dc3528d37b48e0d71a246",
+      "remote_lfs_sha256": null
+    },
+    {
+      "path": "tokenizer.json",
+      "bytes": 17082913,
+      "sha256": "b60b6b43406a48bf3638526314f3d232d97058bc93472ff2de930d43686fa441",
+      "remote_lfs_sha256": "b60b6b43406a48bf3638526314f3d232d97058bc93472ff2de930d43686fa441"
+    },
+    {
+      "path": "tokenizer_config.json",
+      "bytes": 496,
+      "sha256": "3f5961b9ac86288cccdb97f32fb848d6187c78e1603958c53f3ea1f296b7d8a2",
+      "remote_lfs_sha256": null
+    },
+    {
+      "path": "special_tokens_map.json",
+      "bytes": 280,
+      "sha256": "06e405a36dfe4b9604f484f6a1e619af1a7f7d09e34a8555eb0b77b66318067f",
+      "remote_lfs_sha256": null
+    },
+    {
+      "path": "onnx/model_quantized.onnx",
+      "bytes": 118100406,
+      "sha256": "b3234f3f2e79d23c1cc844c7ce1305563d51ee2f2a449f9f1d8fbe3f7668d9a3",
+      "remote_lfs_sha256": "b3234f3f2e79d23c1cc844c7ce1305563d51ee2f2a449f9f1d8fbe3f7668d9a3"
+    },
+    {
+      "path": "README.md",
+      "bytes": 541,
+      "sha256": "8458d398c7d24e2c36b8ea12a71de7a6751fda968d9043c77f26d8c39d685660",
+      "remote_lfs_sha256": null
+    }
+  ]
+}

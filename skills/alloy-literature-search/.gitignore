@@ -1,0 +1,9 @@
+.venv/
+.build/
+__pycache__/
+*.pyc
+.env
+connection.local.json
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal

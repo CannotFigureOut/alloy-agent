@@ -1,0 +1,466 @@
+{
+  "id": "alloy-literature-search",
+  "name": "铝合金文献语义检索",
+  "description": "只读检索本地中英文铝合金文献，返回按分数降序的原文证据、分数和出处；分析整合由调用LLM完成。",
+  "version": "1.1.0",
+  "stage": 1,
+  "status": "ready",
+  "transport": "python",
+  "entrypoint": "skills.alloy-literature-search.alloy_literature_search:handle",
+  "instructions": "SKILL.md",
+  "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "query": {
+        "type": "string",
+        "minLength": 1,
+        "description": "中文或英文检索问题，原样传入本地检索器。"
+      },
+      "top_k": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20,
+        "default": 5
+      },
+      "language": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "enum": [
+          null,
+          "zh",
+          "en"
+        ],
+        "default": null,
+        "description": "文献语言筛选，null同时检索中英文。"
+      },
+      "paper_id": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 1,
+        "default": null
+      },
+      "mode": {
+        "type": "string",
+        "enum": [
+          "rerank",
+          "dense"
+        ],
+        "default": "rerank",
+        "description": "rerank按本地相关性重排序，dense严格按余弦相似度降序。"
+      },
+      "message": {
+        "type": "string",
+        "minLength": 1
+      },
+      "scenario": {
+        "type": "string"
+      },
+      "goals": {
+        "type": "object"
+      },
+      "round": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "previous": {
+        "type": "array"
+      }
+    },
+    "anyOf": [
+      {
+        "required": [
+          "query"
+        ]
+      },
+      {
+        "required": [
+          "message"
+        ]
+      }
+    ]
+  },
+  "output_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "Alloy literature retrieval result",
+    "type": "object",
+    "required": [
+      "schema_version",
+      "status",
+      "skill_id",
+      "data",
+      "evidence",
+      "warnings"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "schema_version": {
+        "const": "1.0"
+      },
+      "status": {
+        "enum": [
+          "ok",
+          "error"
+        ]
+      },
+      "skill_id": {
+        "const": "alloy-literature-search"
+      },
+      "data": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "top_k": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20
+          },
+          "result_count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 20
+          },
+          "filters": {
+            "type": "object",
+            "properties": {
+              "language": {
+                "enum": [
+                  null,
+                  "zh",
+                  "en"
+                ]
+              },
+              "paper_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "language",
+              "paper_id"
+            ],
+            "additionalProperties": false
+          },
+          "ranking": {
+            "type": "object",
+            "required": [
+              "mode",
+              "order",
+              "primary_score_type",
+              "similarity_type",
+              "embedding_model_id"
+            ],
+            "properties": {
+              "mode": {
+                "enum": [
+                  "rerank",
+                  "dense"
+                ]
+              },
+              "order": {
+                "const": "descending"
+              },
+              "primary_score_type": {
+                "enum": [
+                  "cosine",
+                  "reranker_logit"
+                ]
+              },
+              "similarity_type": {
+                "const": "cosine"
+              },
+              "embedding_model_id": {
+                "type": "string"
+              },
+              "reranker": {
+                "type": "object"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "evidence": {
+        "type": "array",
+        "maxItems": 20,
+        "items": {
+          "type": "object",
+          "properties": {
+            "rank": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "score": {
+              "type": "number"
+            },
+            "score_type": {
+              "enum": [
+                "cosine",
+                "reranker_logit"
+              ]
+            },
+            "similarity_score": {
+              "type": "number",
+              "minimum": -1,
+              "maximum": 1
+            },
+            "similarity_type": {
+              "const": "cosine"
+            },
+            "rerank_score": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "paper_id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "language": {
+              "enum": [
+                "zh",
+                "en",
+                null
+              ]
+            },
+            "authors": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "year": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "doi": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "metadata_status": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "type": "string"
+            },
+            "citation": {
+              "type": "string"
+            },
+            "source": {
+              "type": "object",
+              "properties": {
+                "source_path": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "source_sha256": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "text_sha256": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "original_pdf_path": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "original_pdf_sha256": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "start_char": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "end_char": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "start_line": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "end_line": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "pdf_page_start": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "pdf_page_end": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "source_path",
+                "source_sha256",
+                "text_sha256",
+                "original_pdf_path",
+                "original_pdf_sha256",
+                "start_char",
+                "end_char",
+                "start_line",
+                "end_line",
+                "pdf_page_start",
+                "pdf_page_end"
+              ],
+              "additionalProperties": false
+            },
+            "chunk_id": {
+              "type": "string"
+            },
+            "evidence_id": {
+              "type": "string"
+            },
+            "supporting_chunk_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "quality_notes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "rank",
+            "score",
+            "score_type",
+            "similarity_score",
+            "similarity_type",
+            "rerank_score",
+            "paper_id",
+            "title",
+            "language",
+            "authors",
+            "year",
+            "doi",
+            "metadata_status",
+            "text",
+            "citation",
+            "source",
+            "chunk_id",
+            "evidence_id",
+            "supporting_chunk_ids",
+            "quality_notes"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "warnings": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "error": {
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "allOf": [
+      {
+        "if": {
+          "properties": {
+            "status": {
+              "const": "ok"
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "data": {
+              "required": [
+                "query",
+                "top_k",
+                "result_count",
+                "filters",
+                "ranking"
+              ]
+            }
+          },
+          "not": {
+            "required": [
+              "error"
+            ]
+          }
+        },
+        "else": {
+          "required": [
+            "error"
+          ],
+          "properties": {
+            "data": {
+              "maxProperties": 0
+            },
+            "evidence": {
+              "maxItems": 0
+            }
+          }
+        }
+      }
+    ]
+  }
+}

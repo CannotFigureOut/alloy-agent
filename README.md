@@ -81,6 +81,7 @@ MODEL_NAME=your-model-name
 | `performance` | 性能评估与证据来源 | 领域功能待实现 |
 | `process` | 制备、工艺与质控 | 领域功能待实现 |
 | `decision` | 多目标决策与迭代 | 领域功能待实现 |
+| `alloy-literature-search` | 中英文文献检索、排序和可追溯原文 | 已实现；[安装与调用](skills/alloy-literature-search/SKILL.md) |
 
 插件通过 `manifest.json` 注册，按需加载 `SKILL.md`，执行前后校验 JSON Schema。支持服务端配置的 Python 入口和 MCP 工具；请求不能任意指定模块或脚本。模型分析须区分目标、预测、文献与实测，不得将占位结果描述为真实材料验证。
 
@@ -97,7 +98,7 @@ app/mcp_bridge.py    MCP stdio / Streamable HTTP 客户端
 app/mcp_server.py    MCP 接口演示服务
 app/storage.py       SQLite 会话、消息、方案、记忆与轨迹
 app/static/          对话界面、模型设置弹窗与插件侧栏
-skills/              六个 Skill 的 manifest.json 与 SKILL.md
+skills/              六个领域 Skill 及独立封装的文献检索 Skill
 tests/               工作流、模型设置与语义规划测试
 ```
 

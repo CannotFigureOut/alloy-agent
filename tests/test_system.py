@@ -39,7 +39,8 @@ def test_demo_two_rounds_and_memory_isolation(store):
 
 def test_schema_and_planned_contract():
     reg=Registry()
-    assert len(reg.catalog())==6
+    assert len(reg.catalog())==7
+    assert reg.items['alloy-literature-search']['status']=='ready'
     assert 'instructions' not in reg.catalog()[0]
     with pytest.raises(ValidationError):asyncio.run(reg.execute('performance',{}))
     with pytest.raises(ValueError):request('test',goals={'tensile':100,'yield_strength':200,'elongation':101})
@@ -102,7 +103,9 @@ def test_api_roundtrip_and_invalid_input(tmp_path,monkeypatch):
     monkeypatch.setattr(main,'store',Store(tmp_path/'api.db'))
     with TestClient(main.app) as client:
         assert client.get('/').status_code==200
-        assert len(client.get('/api/skills').json())==6
+        catalog=client.get('/api/skills').json()
+        assert len(catalog)==7
+        assert next(skill for skill in catalog if skill['id']=='alloy-literature-search')['status']=='ready'
         sid=client.post('/api/sessions',json={'title':'API test'}).json()['id']
         assert client.post('/api/runs',json=request('unknown')).status_code==404
         assert client.post('/api/runs',json={**request(sid),'rounds':1}).status_code==422
