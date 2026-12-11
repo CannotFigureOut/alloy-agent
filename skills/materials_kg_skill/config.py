@@ -36,10 +36,10 @@ class Settings:
 
     # ---- LLM（OpenAI 或任意 OpenAI 兼容接口，如 DeepSeek） ----
     llm_api_key: str = field(
-        default_factory=lambda: (_env("LLM_API_KEY") or _env("OPENAI_API_KEY") or ""), repr=False
+        default_factory=lambda: (_env("LLM_API_KEY") or _env("MODEL_API_KEY") or _env("OPENAI_API_KEY") or ""), repr=False
     )
-    llm_base_url: str | None = field(default_factory=lambda: _env("LLM_BASE_URL") or None)
-    llm_model: str = field(default_factory=lambda: _env("LLM_MODEL", "gpt-4o-mini") or "gpt-4o-mini")
+    llm_base_url: str | None = field(default_factory=lambda: _env("LLM_BASE_URL") or _env("MODEL_BASE_URL") or None)
+    llm_model: str = field(default_factory=lambda: _env("LLM_MODEL") or _env("MODEL_NAME", "gpt-4o-mini") or "gpt-4o-mini")
     embedding_model: str = field(
         default_factory=lambda: _env("EMBEDDING_MODEL", "text-embedding-3-small") or "text-embedding-3-small"
     )

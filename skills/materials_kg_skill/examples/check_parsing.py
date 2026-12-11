@@ -111,7 +111,7 @@ def main() -> int:
     if all("1874" in m for m in results.values() if m):
         print("[FAIL] 孤立页码未清理")
         ok = False
-    print("\n结论：" + ("全部通过 ✅" if ok else "存在问题 ❌（见上方输出）"))
+    print("\n结论：" + ("全部通过 [OK]" if ok else "存在问题 [FAIL]（见上方输出）"))
     return 0 if ok else 1
 
 

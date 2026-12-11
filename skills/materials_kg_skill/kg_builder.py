@@ -161,7 +161,7 @@ def _call_llm_json(messages: list[dict[str, str]]) -> dict[str, Any]:
         content = response.choices[0].message.content or ""
         return _parse_json_loose(content)
     except Exception as exc:
-        print(f"  ⚠️ JSON模式失败或超时: {exc}，尝试普通模式...")
+        print(f"  [WARN] JSON模式失败或超时: {exc}，尝试普通模式...")
         try:
             # 降级：去掉 JSON 模式再试最后一次
             kwargs.pop("response_format", None)
@@ -455,14 +455,14 @@ def build_knowledge_graph(
         for future in as_completed(futures):
             index, data, rows, error = future.result()
             if error:
-                print(f"  ❌ 第 {index + 1} 块解析失败: {error}")
+                print(f"  [ERROR] 第 {index + 1} 块解析失败: {error}")
                 errors.append({"chunk_index": str(index), "error": error})
             else:
                 for ent in data.get("entities") or []:
                     if isinstance(ent, dict) and ent.get("name"):
                         entity_names.add(str(ent["name"]).strip())
                 all_rows.extend(rows)
-                print(f"  ✅ 第 {index + 1} 块完成，提取了 {len(rows)} 条知识。")
+                print(f"  [OK] 第 {index + 1} 块完成，提取了 {len(rows)} 条知识。")
 
     print(f"========== 抽取完成，共获得 {len(all_rows)} 条知识，准备写入数据库 ==========\n")
 
