@@ -1,6 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from .config import ROOT, DB, MODE, MODEL
@@ -8,6 +8,7 @@ from .schemas import RunInput, NewSession, PlanConfirmation, ModelConfiguration
 from .storage import Store
 from .registry import Registry
 from .workflow import run_workflow
+from .workbench import router as workbench_router
 
 store=Store(DB)
 registry=Registry()
@@ -19,6 +20,7 @@ async def lifespan(app):
     await asyncio.gather(*tasks.values(),return_exceptions=True)
 
 app=FastAPI(title='AlloyPilot · 铝合金设计智能体',version='0.1.0',lifespan=lifespan)
+app.include_router(workbench_router)
 app.mount('/static',StaticFiles(directory=ROOT/'app/static'),name='static')
 @app.get('/')
 def home():return FileResponse(ROOT/'app/static/index.html')
@@ -29,6 +31,15 @@ def config():
     return {'mode':mode,'model':settings.model_settings.model_name if mode=='openai' else MODEL if mode=='google' else '本地流程演示','domain':'新能源汽车用铝合金'}
 @app.get('/api/skills')
 def skills():return registry.catalog()
+@app.get('/api/knowledge-graph')
+def knowledge_graph(limit:int=Query(500,ge=1,le=1000)):
+    """Expose a read-only Neo4j snapshot for the built-in graph viewer."""
+    from skills.materials_kg_skill.visualization import graph_snapshot
+    try:return graph_snapshot(limit)
+    except (ImportError,ModuleNotFoundError):
+        raise HTTPException(503,'知识图谱缺少运行依赖') from None
+    except Exception:
+        raise HTTPException(503,'知识图谱暂时不可用，请确认 Neo4j 已启动') from None
 @app.post('/api/sessions',status_code=201)
 def session(body:NewSession):return {'id':store.session(body.title)}
 @app.get('/api/sessions')

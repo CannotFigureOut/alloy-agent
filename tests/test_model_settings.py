@@ -7,7 +7,7 @@ from app.model import CompatibleBackend
 def test_save_reload_and_secret_redaction(tmp_path,monkeypatch):
     monkeypatch.setattr(config,'ROOT',tmp_path)
     monkeypatch.setattr(config,'model_settings',config.ModelSettings())
-    (tmp_path/'.env').write_text('DATABASE_PATH=data/test.db\n')
+    (tmp_path/'.env').write_text('# 中文配置\nDATABASE_PATH=data/test.db\n', encoding='utf-8')
     with TestClient(app) as client:
         body={'base_url':'https://example.com/v1/','api_key':'test-secret','model_name':'test-model'}
         response=client.post('/api/model-settings',json=body)
@@ -15,8 +15,9 @@ def test_save_reload_and_secret_redaction(tmp_path,monkeypatch):
         assert 'test-secret' not in response.text
         assert config.active_mode()=='openai'
         assert client.get('/api/config').json()['model']=='test-model'
-        assert 'DATABASE_PATH=data/test.db' in (tmp_path/'.env').read_text()
-        assert 'MODEL_API_KEY' in (tmp_path/'.env').read_text()
+        assert '# 中文配置' in (tmp_path/'.env').read_text(encoding='utf-8')
+        assert 'DATABASE_PATH=data/test.db' in (tmp_path/'.env').read_text(encoding='utf-8')
+        assert 'MODEL_API_KEY' in (tmp_path/'.env').read_text(encoding='utf-8')
         body['api_key']=''
         body['model_name']='another-model'
         assert client.post('/api/model-settings',json=body).status_code==200

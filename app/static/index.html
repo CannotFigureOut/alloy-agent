@@ -1,1 +1,200 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AlloyPilot · 智能体工作台</title><link rel="stylesheet" href="/static/style.css"></head><body><header><strong>◈ AlloyPilot</strong><span>材料设计智能体工作台</span><button id="model-settings">模型设置</button><button id="new">新建对话</button></header><main><section class="chat"><div id="messages" aria-live="polite"><article><h1>从一个材料设计任务开始</h1><p>描述目标，我会检索智能体能力，提供候选工作流，等待你确认后逐步执行。</p></article></div><form id="composer"><div class="entry"><textarea id="prompt" required maxlength="6000" placeholder="例如：为新能源汽车防撞梁设计铝合金，优先考虑强度与轻量化"></textarea><button id="send">生成方案 ↑</button></div><small id="status">确认工作流后才会调用插件执行</small></form></section><aside><h2>可用 Skill 插件</h2><p>每次任务均检索全部智能体介绍</p><div id="skills"></div></aside></main><dialog id="model-dialog"><form id="model-form"><h2>模型设置</h2><p>支持 OpenAI 兼容接口，基础地址通常以 /v1 结尾。</p><label>Base URL<input id="model-url" type="url" placeholder="https://api.example.com/v1" required></label><label>API Key<input id="model-key" type="password" autocomplete="new-password" placeholder="输入 API Key"></label><label>Model name<input id="model-name" required placeholder="服务商提供的模型名称"></label><p>密钥留空时保留已保存的密钥。测试会发送一条简短请求。</p><p id="model-feedback" role="status"></p><div class="model-actions"><button type="button" id="model-close">关闭</button><button type="button" id="model-test">测试连通性</button><button id="model-save" type="submit">保存并应用</button></div></form></dialog><script src="/static/app.js"></script></body></html>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>AlloyPilot · 智能体工作台</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <strong>◈ AlloyPilot</strong>
+    <span>材料设计智能体工作台</span>
+    <button id="literature-search">智能检索</button>
+    <button id="knowledge-graph">知识图谱</button>
+    <button id="model-settings">模型设置</button>
+    <button id="new">新建对话</button>
+  </header>
+  <main>
+    <section class="chat">
+      <div id="messages" aria-live="polite">
+        <article>
+          <h1>从一个材料设计任务开始</h1>
+          <p>描述目标，我会检索智能体能力，提供候选工作流，等待你确认后逐步执行。</p>
+        </article>
+      </div>
+      <form id="composer">
+        <div class="entry">
+          <textarea id="prompt" required maxlength="6000" placeholder="例如：为新能源汽车防撞梁设计铝合金，优先考虑强度与轻量化"></textarea>
+          <button id="send">生成方案 ↑</button>
+        </div>
+        <small id="status">确认工作流后才会调用插件执行</small>
+      </form>
+    </section>
+    <aside>
+      <h2>可用 Skill 插件</h2>
+      <p>每次任务均检索全部智能体介绍</p>
+      <div id="skills"></div>
+    </aside>
+  </main>
+
+  <dialog id="literature-dialog" class="workbench-dialog">
+    <div class="workbench-panel">
+      <div class="workbench-toolbar">
+        <div><h2>智能文献检索</h2><p id="literature-stats">正在读取本地语义库…</p></div>
+        <div class="toolbar-actions">
+          <a id="literature-catalog" class="button-link secondary" target="_blank" rel="noopener">文献目录</a>
+          <button type="button" id="literature-export" class="secondary" disabled>导出结果</button>
+          <button type="button" id="literature-close" class="secondary">关闭</button>
+        </div>
+      </div>
+      <form id="literature-form" class="tool-form compact-form">
+        <label class="grow">检索问题<input id="literature-query" required maxlength="4000" placeholder="例如：6082 铝合金 T6 态的强度与时效工艺"></label>
+        <label>结果数<input id="literature-top-k" type="number" min="1" max="20" value="5"></label>
+        <label>语言<select id="literature-language"><option value="">中英文</option><option value="zh">中文</option><option value="en">英文</option></select></label>
+        <label>Paper ID<input id="literature-paper-id" maxlength="160" placeholder="可选，如 P006"></label>
+        <label>排序<select id="literature-mode"><option value="rerank">重排序</option><option value="dense">余弦相似度</option></select></label>
+        <button id="literature-submit" type="submit">开始检索</button>
+      </form>
+      <p id="literature-feedback" class="feedback" role="status"></p>
+      <div id="literature-results" class="evidence-list"></div>
+    </div>
+  </dialog>
+
+  <dialog id="graph-dialog" class="graph-dialog">
+    <div class="graph-panel">
+      <div class="graph-toolbar">
+        <div><h2>材料知识图谱工作台</h2><p id="graph-status">正在连接 Neo4j…</p></div>
+        <div class="graph-actions">
+          <button type="button" id="graph-refresh">刷新图谱</button>
+          <button type="button" id="graph-close" class="secondary">关闭</button>
+        </div>
+      </div>
+      <nav class="workbench-tabs" aria-label="知识图谱功能">
+        <button type="button" data-workbench-tab="graph-view" class="active">图谱查看</button>
+        <button type="button" data-workbench-tab="graph-query">图谱问答</button>
+        <button type="button" data-workbench-tab="graph-ingest">上传解析与建图</button>
+        <button type="button" data-workbench-tab="graph-library">论文库</button>
+        <button type="button" data-workbench-tab="graph-maintenance">同步维护</button>
+      </nav>
+
+      <section id="graph-view" class="workbench-tab active">
+        <div class="filter-row">
+          <label>搜索节点<input id="graph-search" placeholder="名称或 paper_id"></label>
+          <label>文献<select id="graph-paper-filter"><option value="">全部文献</option></select></label>
+          <label>节点类型<select id="graph-kind-filter"><option value="">全部类型</option></select></label>
+          <label>关系类型<select id="graph-relation-filter"><option value="">全部关系</option></select></label>
+          <button type="button" id="graph-reset" class="secondary">重置视图</button>
+          <button type="button" id="graph-export" class="secondary">导出 JSON</button>
+        </div>
+        <div id="graph-legend" class="graph-legend" aria-label="节点类型图例"></div>
+        <div class="graph-layout">
+          <div id="graph-stage" class="graph-stage">
+            <canvas id="graph-canvas" aria-label="知识图谱节点关系图"></canvas>
+            <div id="graph-tooltip" class="graph-tooltip" hidden></div>
+            <div id="graph-empty" class="graph-empty" hidden>知识图谱中还没有可显示的数据。</div>
+          </div>
+          <aside id="graph-detail" class="graph-detail"><h3>节点详情</h3><p>点击节点查看类型、内容和来源文献。</p></aside>
+        </div>
+        <p class="graph-help">滚轮缩放；拖动画布平移；拖动节点调整位置；悬停查看摘要；点击查看详情。</p>
+      </section>
+
+      <section id="graph-query" class="workbench-tab">
+        <form id="kg-query-form" class="tool-form">
+          <label class="grow">问题<textarea id="kg-question" required maxlength="6000" placeholder="例如：6082-T6 的抗拉强度是多少？来源是什么？"></textarea></label>
+          <label>召回数<input id="kg-top-k" type="number" min="1" max="15" value="5"></label>
+          <button type="submit">查询图谱</button>
+        </form>
+        <p id="kg-query-feedback" class="feedback"></p>
+        <div id="kg-answer" class="result-panel"></div>
+      </section>
+
+      <section id="graph-ingest" class="workbench-tab">
+        <div class="split-grid">
+          <form id="paper-parse-form" class="tool-form stacked">
+            <h3>1. 上传并解析文献</h3>
+            <label>文件<input id="paper-file" type="file" accept=".pdf,.md,.markdown,.txt" required></label>
+            <label>Paper ID<input id="paper-id" maxlength="160" placeholder="默认使用文件名"></label>
+            <label>文献标题<input id="paper-title" maxlength="500" placeholder="默认使用 Paper ID"></label>
+            <div class="option-grid">
+              <label>语言<select id="paper-language"><option value="auto">自动</option><option value="zh">中文</option><option value="en">英文</option></select></label>
+              <label>解析后端<select id="paper-backend"><option value="auto">自动降级</option><option value="pdf2md_skill">pdf2md Skill</option><option value="pymupdf4llm">PyMuPDF4LLM</option><option value="pymupdf_enhanced">PyMuPDF 增强</option></select></label>
+              <label>表格策略<select id="paper-table"><option value="lines_strict">严格线条</option><option value="lines">线条</option><option value="text">文本/三线表</option><option value="explicit">显式</option></select></label>
+              <label>图片 DPI<input id="paper-dpi" type="number" min="72" max="600" value="150"></label>
+            </div>
+            <label class="check"><input id="paper-images" type="checkbox" checked> 导出图片</label>
+            <label class="check"><input id="paper-external" type="checkbox" checked> 优先使用外部 pdf2md Skill</label>
+            <button type="submit" id="paper-parse">解析并暂存</button>
+            <p id="paper-feedback" class="feedback"></p>
+          </form>
+          <div>
+            <h3>2. 校对、保存并构建图谱</h3>
+            <textarea id="paper-markdown" class="markdown-editor" placeholder="解析后的 Markdown 会显示在这里，可人工校对。"></textarea>
+            <div class="toolbar-actions wrap">
+              <button type="button" id="paper-save" class="secondary">仅保存 Markdown</button>
+              <button type="button" id="paper-build">保存并构建图谱</button>
+              <button type="button" id="paper-graphrag">使用 GraphRAG 建图</button>
+            </div>
+            <pre id="paper-build-result" class="json-result"></pre>
+            <div id="paper-images-preview" class="image-grid"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="graph-library" class="workbench-tab">
+        <div class="filter-row">
+          <label>已入库文献<select id="paper-library-select"><option value="">请选择</option></select></label>
+          <button type="button" id="paper-library-refresh" class="secondary">刷新列表</button>
+          <a id="paper-download" class="button-link secondary" hidden>下载 Markdown</a>
+        </div>
+        <p id="paper-library-meta" class="feedback"></p>
+        <textarea id="paper-library-markdown" class="markdown-editor" placeholder="选择文献后显示内容"></textarea>
+        <div class="toolbar-actions wrap">
+          <button type="button" id="paper-library-save" class="secondary">保存校对</button>
+          <button type="button" id="paper-library-build">重新构建图谱</button>
+        </div>
+        <div id="paper-library-images" class="image-grid"></div>
+      </section>
+
+      <section id="graph-maintenance" class="workbench-tab">
+        <div class="split-grid">
+          <div>
+            <h3>运行状态</h3>
+            <button type="button" id="workbench-status-refresh" class="secondary">刷新状态</button>
+            <pre id="workbench-status-output" class="json-result"></pre>
+            <button type="button" id="graph-indexes">创建/修复图谱索引</button>
+          </div>
+          <form id="sync-form" class="tool-form stacked">
+            <h3>语义文献库增量同步</h3>
+            <label>最多同步篇数<input id="sync-limit" type="number" min="0" max="10000" placeholder="留空表示全部"></label>
+            <label class="check"><input id="sync-dry" type="checkbox" checked> 仅预览，不写入 Neo4j</label>
+            <label class="check"><input id="sync-force" type="checkbox"> 强制重建未变化文献</label>
+            <button type="submit">执行同步</button>
+            <p class="warning-text">关闭“仅预览”后会调用模型抽取并写入 Neo4j，可能耗时并产生 API 费用。</p>
+            <pre id="sync-result" class="json-result"></pre>
+          </form>
+        </div>
+      </section>
+    </div>
+  </dialog>
+
+  <dialog id="model-dialog">
+    <form id="model-form">
+      <h2>模型设置</h2>
+      <p>支持 OpenAI 兼容接口，基础地址通常以 /v1 结尾。</p>
+      <label>Base URL<input id="model-url" type="url" placeholder="https://api.example.com/v1" required></label>
+      <label>API Key<input id="model-key" type="password" autocomplete="new-password" placeholder="输入 API Key"></label>
+      <label>Model name<input id="model-name" required placeholder="服务商提供的模型名称"></label>
+      <p>密钥留空时保留已保存的密钥。测试会发送一条简短请求。</p>
+      <p id="model-feedback" role="status"></p>
+      <div class="model-actions">
+        <button type="button" id="model-close">关闭</button>
+        <button type="button" id="model-test">测试连通性</button>
+        <button id="model-save" type="submit">保存并应用</button>
+      </div>
+    </form>
+  </dialog>
+  <script src="/static/app.js"></script>
+  <script src="/static/workbench.js"></script>
+</body>
+</html>

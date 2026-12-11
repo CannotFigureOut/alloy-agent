@@ -5,9 +5,9 @@
 """
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
-__all__ = ["config", "pdf_parser", "kg_builder", "rag_query", "get_tools", "TOOL_SPECS"]
+__all__ = ["config", "pdf_parser", "kg_builder", "rag_query", "get_tools", "TOOL_SPECS", "library_sync"]
 
 
 def get_tools() -> list:
@@ -18,7 +18,7 @@ def get_tools() -> list:
         for fn in get_tools():
             framework.register(fn)
     """
-    from . import kg_builder, pdf_parser, rag_query
+    from . import kg_builder, library_sync, pdf_parser, rag_query
 
     return [
         pdf_parser.parse_pdf_to_markdown,
@@ -26,6 +26,7 @@ def get_tools() -> list:
         kg_builder.build_from_pdf_graphrag,
         rag_query.retrieve_context,
         rag_query.rag_query,
+        library_sync.sync_library,
     ]
 
 
@@ -64,3 +65,18 @@ TOOL_SPECS: list[dict] = [
         "required": ["question"],
     },
 ]
+
+
+TOOL_SPECS.append(
+    {
+        "name": "sync_library",
+        "description": "把语义检索 Markdown 文献库增量同步到 Neo4j，按来源哈希跳过未变化文献。",
+        "parameters": {
+            "source_dir": {"type": "string", "description": "Markdown 文献目录；默认使用内置语义文献库"},
+            "limit": {"type": "integer", "minimum": 0, "description": "最多同步的文献数"},
+            "force": {"type": "boolean", "description": "是否强制重建未变化文献"},
+            "dry_run": {"type": "boolean", "description": "仅发现文件，不连接 Neo4j"},
+        },
+        "required": [],
+    }
+)

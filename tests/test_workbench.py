@@ -1,0 +1,225 @@
+import base64
+import importlib
+from types import SimpleNamespace
+
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+
+client = TestClient(app)
+
+
+def _temp_library(monkeypatch, tmp_path):
+    monkeypatch.setenv("PAPER_LIBRARY_DIR", str(tmp_path / "papers"))
+    from skills.materials_kg_skill import config as kg_config
+
+    monkeypatch.setattr(kg_config, "_settings", None)
+    monkeypatch.setattr(kg_config, "_llm_client", None)
+    return tmp_path / "papers"
+
+
+def test_literature_stats_exposes_bundled_library():
+    response = client.get("/api/workbench/literature/stats")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["markdown_count"] >= 154
+    assert data["pdf_total_count"] > 0
+    assert data["pdf_lfs_missing"] > 0
+    assert data["pdf_count"] + data["pdf_lfs_missing"] == data["pdf_total_count"]
+    assert data["database_ready"] is True
+    assert data["catalog_url"] == "/api/workbench/literature/catalog"
+
+
+def test_literature_search_calls_skill_public_function(monkeypatch):
+    module = importlib.import_module(
+        "skills.alloy-literature-search.alloy_literature_search"
+    )
+    seen = {}
+
+    def fake_search(query, **kwargs):
+        seen.update(query=query, **kwargs)
+        return {
+            "status": "ok",
+            "data": {"result_count": 1},
+            "evidence": [{"paper_id": "P001", "text": "evidence"}],
+            "warnings": [],
+        }
+
+    monkeypatch.setattr(module, "search_alloy_literature", fake_search)
+    response = client.post(
+        "/api/workbench/literature/search",
+        json={
+            "query": "  6082 时效  ",
+            "top_k": 3,
+            "language": "zh",
+            "paper_id": "P001",
+            "mode": "dense",
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["evidence"][0]["paper_id"] == "P001"
+    assert seen == {
+        "query": "6082 时效",
+        "top_k": 3,
+        "language": "zh",
+        "paper_id": "P001",
+        "mode": "dense",
+    }
+
+
+
+def test_lfs_pointer_pdf_is_reported_unavailable(monkeypatch, tmp_path):
+    from app import workbench
+
+    root = tmp_path / "runtime"
+    source_dir = root / "sources"
+    source_dir.mkdir(parents=True)
+    (source_dir / "P001.md").write_text("# paper", encoding="utf-8")
+    (source_dir / "P001.pdf").write_text(
+        "version https://git-lfs.github.com/spec/v1\n"
+        "oid sha256:0123456789abcdef\n"
+        "size 123456\n",
+        encoding="utf-8",
+    )
+    data_dir = root / "data"
+    data_dir.mkdir()
+    (data_dir / "alloy_literature.sqlite").write_bytes(b"sqlite")
+    monkeypatch.setattr(workbench, "LITERATURE_ROOT", root)
+
+    stats = client.get("/api/workbench/literature/stats")
+    assert stats.status_code == 200
+    assert stats.json()["pdf_count"] == 0
+    assert stats.json()["pdf_total_count"] == 1
+    assert stats.json()["pdf_lfs_missing"] == 1
+
+    response = client.get("/api/workbench/literature/source/P001/pdf")
+    assert response.status_code == 503
+    assert "git lfs pull" in response.json()["detail"]
+
+
+def test_search_marks_lfs_pdf_unavailable(monkeypatch, tmp_path):
+    from app import workbench
+
+    root = tmp_path / "runtime"
+    source_dir = root / "sources"
+    source_dir.mkdir(parents=True)
+    (source_dir / "P001.pdf").write_text(
+        "version https://git-lfs.github.com/spec/v1\n"
+        "oid sha256:0123456789abcdef\n"
+        "size 123456\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(workbench, "LITERATURE_ROOT", root)
+    result = workbench._mark_pdf_availability(
+        {"evidence": [{"source": {"original_pdf_path": "sources/P001.pdf"}}]}
+    )
+    assert result["evidence"][0]["source"]["pdf_available"] is False
+
+
+def test_markdown_upload_save_and_read(monkeypatch, tmp_path):
+    from app import workbench
+
+    _temp_library(monkeypatch, tmp_path)
+    monkeypatch.setattr(workbench, "UPLOAD_DIR", tmp_path / "uploads")
+    markdown = "# 测试文献\n\n屈服强度为 300 MPa。"
+    encoded = base64.b64encode(markdown.encode("utf-8")).decode("ascii")
+
+    response = client.post(
+        "/api/workbench/papers/parse",
+        json={
+            "file_name": "test.md",
+            "content_base64": encoded,
+            "paper_id": "WEB_TEST",
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["markdown"] == markdown
+
+    detail = client.get("/api/workbench/papers/WEB_TEST")
+    assert detail.status_code == 200
+    assert detail.json()["markdown"] == markdown
+    assert detail.json()["paper"]["paper_id"] == "WEB_TEST"
+
+    updated = markdown + "\n\n人工校对完成。"
+    saved = client.post(
+        "/api/workbench/papers/save",
+        json={"paper_id": "WEB_TEST", "markdown": updated},
+    )
+    assert saved.status_code == 200
+    assert client.get("/api/workbench/papers/WEB_TEST/download").text.replace("\r\n", "\n") == updated
+
+
+def test_graph_query_calls_public_skill_api(monkeypatch):
+    from app import workbench
+    from skills.materials_kg_skill import rag_query as rag_module
+
+    monkeypatch.setattr(workbench, "_sync_skill_model_settings", lambda: None)
+    monkeypatch.setattr(
+        rag_module,
+        "rag_query",
+        lambda question, top_k, include_context: {
+            "question": question,
+            "answer": "图谱回答",
+            "sources": [],
+            "keywords": ["6082"],
+            "retrieved": 0,
+            "method": "keyword",
+            "context": "",
+        },
+    )
+    response = client.post(
+        "/api/workbench/knowledge-graph/query",
+        json={"question": "  6082 的强度？ ", "top_k": 4},
+    )
+    assert response.status_code == 200
+    assert response.json()["answer"] == "图谱回答"
+    assert response.json()["question"] == "6082 的强度？"
+
+
+def test_status_is_redacted(monkeypatch):
+    from app import workbench
+    from skills.materials_kg_skill import pdf_parser
+
+    settings = SimpleNamespace(
+        neo4j_configured=False,
+        llm_configured=True,
+        pdf2md_available=False,
+        public_dict=lambda: {
+            "NEO4J_PASSWORD": "***",
+            "LLM_API_KEY": "***",
+            "LLM_MODEL": "deepseek-chat",
+        },
+    )
+    monkeypatch.setattr(workbench, "_sync_skill_model_settings", lambda: settings)
+    monkeypatch.setattr(pdf_parser, "list_paper_library", lambda: [])
+    response = client.get("/api/workbench/status")
+    assert response.status_code == 200
+    text = response.text
+    assert '"LLM_API_KEY":"***"' in text
+    assert "actual-secret" not in text
+
+
+def test_rejects_unsafe_ids_and_graphrag_without_pdf(monkeypatch, tmp_path):
+    from app import workbench
+
+    _temp_library(monkeypatch, tmp_path)
+    monkeypatch.setattr(workbench, "UPLOAD_DIR", tmp_path / "uploads")
+    monkeypatch.setattr(workbench, "_sync_skill_model_settings", lambda: None)
+
+    unsafe = client.post(
+        "/api/workbench/papers/save",
+        json={"paper_id": "../outside", "markdown": "content"},
+    )
+    assert unsafe.status_code == 422
+
+    response = client.post(
+        "/api/workbench/knowledge-graph/build",
+        json={
+            "paper_id": "NO_PDF",
+            "markdown": "# only markdown",
+            "backend": "graphrag",
+        },
+    )
+    assert response.status_code == 404
+    assert "需要先上传" in response.json()["detail"]

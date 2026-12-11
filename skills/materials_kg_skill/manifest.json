@@ -1,0 +1,186 @@
+{
+  "id": "materials-knowledge-graph",
+  "name": "材料知识图谱问答",
+  "description": "查询 Neo4j 材料知识图谱并返回可追溯文献证据；可通过 library_sync.py 把现有语义检索 Markdown 文献库增量建图。",
+  "version": "0.2.0",
+  "stage": 1,
+  "status": "ready",
+  "transport": "python",
+  "entrypoint": "skills.materials_kg_skill.integration:handle",
+  "instructions": "SKILL.md",
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "question": {
+        "type": "string",
+        "minLength": 1
+      },
+      "top_k": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 15,
+        "default": 5
+      },
+      "message": {
+        "type": "string",
+        "minLength": 1
+      },
+      "scenario": {
+        "type": "string"
+      },
+      "goals": {
+        "type": "object"
+      },
+      "round": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "previous": {
+        "type": "array"
+      }
+    },
+    "anyOf": [
+      {
+        "required": [
+          "question"
+        ]
+      },
+      {
+        "required": [
+          "message"
+        ]
+      }
+    ]
+  },
+  "output_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "required": [
+      "schema_version",
+      "status",
+      "skill_id",
+      "data",
+      "evidence",
+      "warnings"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "schema_version": {
+        "const": "1.0"
+      },
+      "status": {
+        "enum": [
+          "ok",
+          "error"
+        ]
+      },
+      "skill_id": {
+        "const": "materials-knowledge-graph"
+      },
+      "data": {
+        "type": "object",
+        "required": [
+          "question"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "question": {
+            "type": "string"
+          },
+          "answer": {
+            "type": "string"
+          },
+          "keywords": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "retrieved": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "method": {
+            "enum": [
+              "fulltext",
+              "contains",
+              "none"
+            ]
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "index",
+                "title",
+                "paper_id"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "index": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "title": {
+                  "type": "string"
+                },
+                "paper_id": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "evidence": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "rank",
+            "paper_id",
+            "title"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "rank": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "paper_id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "warnings": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "error": {
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

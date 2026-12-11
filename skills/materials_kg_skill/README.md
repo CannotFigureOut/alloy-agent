@@ -339,3 +339,40 @@ git push -u origin main
 | `requirements.txt` | ✅ 核心 / 界面 / 可选三组 |
 | `README.md` | ✅ 本文件 |
 | 额外 | `config.py`、`__init__.py`（get_tools / TOOL_SPECS）、`.env.example`、`.gitignore`、`examples/demo.py`、`examples/check_parsing.py` |
+
+---
+
+## 九、接入 alloy-agent 与现有语义文献库
+
+主程序通过本目录的 `manifest.json` 和 `integration.py` 自动发现“材料知识图谱问答”，
+不需要修改 `app/registry.py`、工作流、规划器或前端。知识图谱模型配置会优先读取
+`LLM_*`，未设置时复用主程序网页保存的 `MODEL_API_KEY`、`MODEL_BASE_URL` 和
+`MODEL_NAME`。
+
+仅安装查询和 Markdown 建图所需的轻量依赖：
+
+```bash
+uv pip install --python .venv/Scripts/python.exe -r skills/materials_kg_skill/requirements-core.txt
+```
+
+Neo4j 启动并配置连接后，可先确认现有语义文献库：
+
+```bash
+python -m skills.materials_kg_skill.library_sync --dry-run --limit 5
+```
+
+再小批量建图验证（会调用已配置的大模型，产生 API 用量）：
+
+```bash
+python -m skills.materials_kg_skill.library_sync --limit 1 --fail-fast
+```
+
+确认抽取质量后去掉 `--limit`。同步器会在 `Literature` 节点保存 Markdown 的 SHA-256，
+后续运行自动跳过未变化文献；只有需要全部重建时才使用 `--force`。Neo4j 数据库和
+`.env` 都是本地/部署配置，不应提交到 Git。
+
+### 共享仓库提交原则
+
+本 Skill 应在独立功能分支提交。只暂存代码、清单、文档和测试，不要使用
+`git add .`，也不要把 `.env`、Neo4j 数据目录、运行日志或本地生成的模型/数据库变化
+混进提交。推送功能分支后通过 Pull Request 合并到 `main`。
