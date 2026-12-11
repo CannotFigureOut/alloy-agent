@@ -6,6 +6,18 @@ async function session(){if(!sid){sid=(await api('/api/sessions',{title:'材料�
 function showPlan(plan){if(!plan.candidates?.length){box(plan.reply);return}const a=box((plan.reply?plan.reply+'\n\n':'')+`已检索 ${plan.catalog.length} 个智能体介绍。\n${plan.planner}\n请选择候选工作流；确认后将逐步执行。`);for(const c of plan.candidates){const d=document.createElement('div');d.className='candidate';const t=document.createElement('strong');t.textContent=c.name;const p=document.createElement('p');p.textContent=c.reason+'\n'+c.steps.map(id=>plan.catalog.find(s=>s.id===id)?.name||id).join(' → ')+` · ${c.rounds} 轮`;const b=document.createElement('button');b.className='confirm';b.textContent='确认并执行';b.onclick=()=>execute(plan.id,c.id,a);d.append(t,p,b);a.append(d)}}
 async function execute(pid,cid,a){if(busy)return;lock(true);try{const r=await api(`/api/plans/${pid}/confirm`,{candidate_id:cid});a.querySelectorAll('button').forEach(b=>b.remove());const progress=box('工作流已确认，准备执行…');let seen=0;while(true){const state=await api('/api/runs/'+r.id);for(const e of state.events.slice(seen)){if(e.type==='stage'){const row=document.createElement('div');row.className='step';row.textContent=`第 ${e.round} 轮 · ${e.title}：${e.status==='running'?'执行中':e.result?.status==='not_implemented'?'接口已检查，领域能力待实现':'已完成'}${e.note?'\n'+e.note:''}`;progress.append(row)}}seen=state.events.length;if(state.status!=='running'){box(state.error||state.result.conclusion,state.error?'error':'');break}await new Promise(r=>setTimeout(r,600))}}catch(e){box(e.message,'error')}finally{lock(false)}}
 $('#composer').onsubmit=async e=>{e.preventDefault();if(busy)return;const message=$('#prompt').value.trim();if(!message)return;lock(true);box(message,'user');$('#prompt').value='';try{const plan=await api('/api/plans',{session_id:await session(),message});showPlan(plan)}catch(e){box(e.message,'error')}finally{lock(false)}};
+$('#prompt').addEventListener('keydown',e=>{
+    if(e.key!=='Enter'||e.isComposing||e.keyCode===229)return;
+    e.preventDefault();
+    if(e.metaKey||e.ctrlKey){
+        const input=e.currentTarget;
+        if(input.value.length-(input.selectionEnd-input.selectionStart)>=input.maxLength)return;
+        input.setRangeText('\n',input.selectionStart,input.selectionEnd,'end');
+        input.dispatchEvent(new Event('input',{bubbles:true}));
+        return;
+    }
+    if(!busy)$('#composer').requestSubmit();
+});
 $('#new').onclick=()=>{sid=null;localStorage.removeItem('alloy-session');$('#messages').replaceChildren();box('新对话已就绪，请描述任务。')};
 (async()=>{try{const skills=await api('/api/skills');for(const s of skills){const d=document.createElement('div');d.className='skill';const n=document.createElement('strong');n.textContent=s.name;const p=document.createElement('p');p.textContent=s.description;const b=document.createElement('span');b.className='badge';b.textContent=s.status==='planned'?'待实现 · 可编排':s.status;d.append(n,p,b);$('#skills').append(d)}sid=localStorage.getItem('alloy-session');if(sid){const state=await api('/api/sessions/'+sid);if(state.messages.length){$('#messages').replaceChildren();for(const m of state.messages)box(m.content,m.role==='user'?'user':'')}for(const plan of state.plans||[])showPlan(plan);for(const run of state.runs.filter(r=>r.status==='running'))box('已有运行中的任务：'+run.id)}}catch(e){box(e.message,'error')}})();
 
