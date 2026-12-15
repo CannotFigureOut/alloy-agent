@@ -1,11 +1,23 @@
+# 密钥与虚拟环境（严禁上传）
 .env
-paper_library/
+.venv/
+.venv-mineru/
+venv/
 __pycache__/
 *.py[cod]
-.venv/
-venv/
+
+# Workbuddy 批处理临时文件与缓存
+.workbuddy/
 .streamlit/
-# pyvis 生成子图时落下的静态资源
-lib/
+_batch_ingest*
+_watchdog*
+_state_backup.json
+_en_state.json
+_test_parse.py
+_conn_test.py
+temp_mineru_*
 *.log
 .DS_Store
+
+# pyvis 生成的本地静态资源
+lib/

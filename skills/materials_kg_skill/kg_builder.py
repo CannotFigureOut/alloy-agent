@@ -70,22 +70,16 @@ EXTRACTION_SYSTEM_PROMPT = """你是一位材料科学文献信息抽取专家�
 
 JSON 结构要求：
 {
-  "entities": [{"name": "实体名", "type": "Material/Property/Value/Process", "description": "简述"}],
-  "knowledge": [
-    {
-      "statement": "一句完整的知识陈述",
-      "evidence": "原文支撑句",
-      "materials": ["实体名"],
-      "properties": ["实体名"],
-      "values": ["实体名"],
-      "processes": ["实体名"]
-    }
-  ]
+  "entities": [...],
+  "knowledge": [...],
+  "perspectives": ["必须从以下选项中选，可多选：组分设计、工艺设计、性能表征"],
+  "directions": ["必须从以下选项中选，可多选：微合金化、T6时效、挤压成型、焊接工艺、强韧化机制、晶粒细化、耐腐蚀性能、疲劳性能"]
 }
 规则：
 1. 宁缺毋滥，只提取明确的事实。
 2. materials/properties/values/processes 里的名字必须在 entities 中出现过。
-3. 如果没有提取到，返回 {"entities": [], "knowledge": []}。"""
+3. perspectives 和 directions **只能严格从上面给定的选项列表中选择最符合的**，绝不能自己编造新词。如果没有符合的，返回空数组 []。
+"""
 
 
 def build_extraction_prompt(chunk: str, paper_id: str, title: str) -> str:
@@ -318,7 +312,10 @@ def build_rows_from_extraction(
 # ------------------------------ Neo4j 写入 ------------------------------
 CYPHER_LITERATURE = """
 MERGE (l:Literature {paper_id: $paper_id})
-SET l.title = $title, l.source_file = $source_file, l.updated_at = datetime()
+SET l.title = $title, 
+    l.source_file = $source_file, 
+    l.perspectives = $perspectives, 
+    l.directions = $directions
 """
 
 CYPHER_KNOWLEDGE = """
@@ -373,9 +370,17 @@ def _persist(
     paper_id: str,
     title: str,
     source_file: str,
+    perspectives: list[str],
+    directions: list[str],
     rows: list[dict[str, Any]],
 ) -> None:
-    params = {"paper_id": paper_id, "title": title, "source_file": source_file}
+    params = {
+        "paper_id": paper_id,
+        "title": title,
+        "source_file": source_file,
+        "perspectives": perspectives,
+        "directions": directions
+    }
     tx.run(CYPHER_LITERATURE, **params)
     if not rows:
         return
@@ -434,6 +439,8 @@ def build_knowledge_graph(
     all_rows: list[dict[str, Any]] = []
     entity_names: set[str] = set()
     errors: list[dict[str, str]] = []
+    all_perspectives: set[str] = set()
+    all_directions: set[str] = set()
 
     print(f"\n========== 开始并发处理文献: {pid} ==========")
     print(f"共切分为 {len(chunks)} 个文本块，启动 3 个并发线程...")
@@ -461,6 +468,13 @@ def build_knowledge_graph(
                 for ent in data.get("entities") or []:
                     if isinstance(ent, dict) and ent.get("name"):
                         entity_names.add(str(ent["name"]).strip())
+
+                # 【新增这两段：收集并去重标签】
+                for p in data.get("perspectives") or []:
+                    if p: all_perspectives.add(str(p).strip())
+                for d in data.get("directions") or []:
+                    if d: all_directions.add(str(d).strip())
+
                 all_rows.extend(rows)
                 print(f"  ✅ 第 {index + 1} 块完成，提取了 {len(rows)} 条知识。")
 
@@ -471,7 +485,12 @@ def build_knowledge_graph(
 
     driver = get_driver()
     with driver.session(database=s.neo4j_database) as session:
-        session.execute_write(_persist, pid, title, source_file or "", all_rows)
+        session.execute_write(
+            _persist,
+            pid, title, source_file or "",
+            list(all_perspectives), list(all_directions),
+            all_rows
+        )
 
     return {
         "paper_id": pid,

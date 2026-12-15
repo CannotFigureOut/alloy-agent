@@ -40,12 +40,12 @@ except ImportError:  # pragma: no cover
     from rag_query import graph_stats, rag_query, retrieve_context
 
 NODE_COLORS = {
-    "Literature": "#ef5350",
-    "Knowledge": "#42a5f5",
-    "Material": "#66bb6a",
-    "Property": "#ffa726",
-    "Value": "#ab47bc",
-    "Process": "#26c6da",
+    "Literature": "#DC2234",  # 深红色（文献）
+    "Knowledge": "#E57661",   # 珊瑚粉（知识）
+    "Material": "#1F9A49",    # 翠绿色（材料）
+    "Property": "#7F649D",    # 莫兰迪紫（性能）
+    "Value": "#C7C428",       # 芥末黄（数值）
+    "Process": "#0173B2",     # 科技蓝（工艺）
 }
 
 
@@ -59,22 +59,40 @@ def graph_stats_safe() -> dict[str, int]:
         return {}
 
 
-def render_subgraph(paper_id: str | None, limit: int = 120) -> str:
-    """查询子图并用 pyvis 生成 HTML 片段；无数据返回空字符串。"""
+def render_subgraph(paper_ids: list[str] | None = None, limit: int = 150) -> str:
+    """查询子图并用 pyvis 生成 HTML 片段；支持传入多个 paper_id 聚合展示。"""
     from pyvis.network import Network
 
     params: dict[str, object] = {"limit": limit}
-    if paper_id:
+    if paper_ids:
         cypher = """
-        MATCH (l:Literature {paper_id: $paper_id})-[:REPORTS]->(k:Knowledge)
-        MATCH (k)-[r]->(b)
-        RETURN id(l) AS aid, 'Literature' AS alabel, l.title AS aname,
-               id(b) AS bid, labels(b)[0] AS blabel,
-               coalesce(b.name, b.statement, b.paper_id, b.uid) AS bname,
+        // 1. 文献 -> 材料 / 性能 （第一层级向下）
+        MATCH (l:Literature)-[:REPORTS]->(k:Knowledge)-[r]->(b)
+        WHERE l.paper_id IN $paper_ids AND (b:Material OR b:Property)
+        RETURN id(l) AS aid, 'Literature' AS alabel, l.title AS aname, 
+               id(b) AS bid, labels(b)[0] AS blabel, coalesce(b.name) AS bname, 
+               type(r) AS rel
+
+        UNION
+
+        // 2. 材料 -> 工艺 （第二层级向下，注意这里不再连向文献）
+        MATCH (l:Literature)-[:REPORTS]->(k:Knowledge)-[:ABOUT_MATERIAL]->(m:Material)-[r:PROCESSED_BY]->(p:Process)
+        WHERE l.paper_id IN $paper_ids
+        RETURN id(m) AS aid, labels(m)[0] AS alabel, m.name AS aname, 
+               id(p) AS bid, labels(p)[0] AS blabel, coalesce(p.name) AS bname, 
+               type(r) AS rel
+
+        UNION
+
+        // 3. 性能 -> 数值 （第二层级向下）
+        MATCH (l:Literature)-[:REPORTS]->(k:Knowledge)-[:HAS_PROPERTY]->(pr:Property)-[r:HAS_VALUE]->(v:Value)
+        WHERE l.paper_id IN $paper_ids
+        RETURN id(pr) AS aid, labels(pr)[0] AS alabel, pr.name AS aname, 
+               id(v) AS bid, labels(v)[0] AS blabel, coalesce(v.name) AS bname, 
                type(r) AS rel
         LIMIT $limit
         """
-        params["paper_id"] = paper_id
+        params["paper_ids"] = paper_ids
     else:
         cypher = """
         MATCH (a)-[r]->(b)
@@ -92,12 +110,45 @@ def render_subgraph(paper_id: str | None, limit: int = 120) -> str:
     if not rows:
         return ""
 
-    net = Network(height="500px", width="100%", bgcolor="#15171c", font_color="#e8eaf0", directed=True)
+    # 1. 初始化画布（白色背景，黑色全局字体）
+    net = Network(height="650px", width="100%", bgcolor="#ffffff", font_color="#000000", directed=True)
+
+    # 2. 设置排版（白底学术风，浅灰色连线）
     net.set_options("""
-    { "physics": { "stabilization": {"iterations": 120},
-                   "barnesHut": {"gravitationalConstant": -12000} },
-      "nodes": {"shape": "dot", "size": 16, "font": {"size": 13}},
-      "edges": {"font": {"size": 10, "align": "middle"}, "arrows": {"to": {"enabled": true}}} }
+    {
+      "physics": {
+        "enabled": true,
+        "forceAtlas2Based": {
+          "gravitationalConstant": -100,
+          "centralGravity": 0.01,
+          "springLength": 200,
+          "springConstant": 0.08
+        },
+        "solver": "forceAtlas2Based",
+        "stabilization": {
+          "enabled": true,
+          "iterations": 600,
+          "updateInterval": 25,
+          "fit": true
+        }
+      },
+      "interaction": {
+        "dragNodes": true,
+        "dragView": true,
+        "zoomView": true,
+        "hover": true
+      },
+      "nodes": {
+        "shape": "dot", 
+        "size": 20, 
+        "font": {"size": 16, "color": "#000000", "face": "arial"}
+      },
+      "edges": {
+        "arrows": {"to": {"enabled": true, "scaleFactor": 0.5, "color": "#666666"}}, 
+        "color": {"color": "rgba(200, 200, 200, 0.5)"}, 
+        "smooth": {"type": "continuous"}
+      }
+    }
     """)
     added: set[str] = set()
     for row in rows:
@@ -107,10 +158,10 @@ def render_subgraph(paper_id: str | None, limit: int = 120) -> str:
                 continue
             label = row[label_key] or "Node"
             name = str(row["aname" if key == "aid" else "bname"] or label)
-            net.add_node(nid, label=name[:40], title=f"{label}: {name}",
+            net.add_node(nid, label=name[:15], title=f"{label}: {name}",
                          color=NODE_COLORS.get(label, "#9e9e9e"))
             added.add(nid)
-        net.add_edge(str(row["aid"]), str(row["bid"]), title=row["rel"], label=row["rel"])
+        net.add_edge(str(row["aid"]), str(row["bid"]), title=row["rel"])
 
     out_path = Path(tempfile.gettempdir()) / "materials_kg_subgraph.html"
     net.save_graph(str(out_path))
@@ -269,20 +320,72 @@ with tab_graph:
         st.info("图谱为空或 Neo4j 未连接。")
 
     st.divider()
-    st.subheader("子图可视化")
-    target = st.selectbox("选择要展示的文献子图", ["（全部）"] + [p["paper_id"] for p in papers])
-    if st.button("绘制子图"):
-        try:
-            html = render_subgraph(None if target == "（全部）" else target)
-            if html:
-                import streamlit.components.v1 as components
+    st.subheader("🧠 多视角领域知识导航")
+    st.markdown("通过宏观视角下钻到具体文献，点击绘制查看微观知识网络。")
 
-                components.html(html, height=520, scrolling=True)
-            else:
-                st.info("没有可展示的子图数据。")
-        except Exception as exc:  # noqa: BLE001
-            st.error(f"绘制失败（是否已安装 pyvis？）：{exc}")
+    try:
+        driver = get_driver()
+        # 1. 查第一级：所有视角
+        with driver.session(database=get_settings().neo4j_database) as session:
+            res_p = session.run("MATCH (l:Literature) UNWIND l.perspectives AS p RETURN DISTINCT p AS perspective")
+            perspectives = [r["perspective"] for r in res_p if r["perspective"]]
 
+        if not perspectives:
+            st.warning("⚠️ 数据库中暂无视角标签。请确认新入库的文献是否提取到了 perspectives 属性。")
+        else:
+            # 2. 选择视角 -> 查第二级：对应方向
+            selected_p = st.selectbox("Step 1: 选择切入视角 (Perspective)", perspectives)
+
+            with driver.session(database=get_settings().neo4j_database) as session:
+                res_d = session.run(
+                    "MATCH (l:Literature) WHERE $p IN l.perspectives UNWIND l.directions AS d RETURN DISTINCT d AS direction",
+                    p=selected_p
+                )
+                directions = [r["direction"] for r in res_d if r["direction"]]
+
+            if directions:
+                # 3. 选择方向 -> 查第三级：对应文献
+                selected_d = st.selectbox("Step 2: 选择研究方向 (Direction)", directions)
+
+                with driver.session(database=get_settings().neo4j_database) as session:
+                    res_l = session.run(
+                        "MATCH (l:Literature) WHERE $d IN l.directions RETURN l.paper_id AS id, l.title AS title",
+                        d=selected_d
+                    )
+                    papers_dict = {(r["title"] or r["id"]): r["id"] for r in res_l}
+
+                if papers_dict:
+                    st.success(f"在【{selected_d}】方向下，共找到 **{len(papers_dict)}** 篇文献。")
+
+                    # 新增：多选框，默认把所有查到的文献全选上
+                    selected_titles = st.multiselect(
+                        "Step 3: 选择要聚合展示的文献 (可多选)",
+                        options=list(papers_dict.keys()),
+                        default=list(papers_dict.keys())
+                    )
+
+                    # 6. 画图按钮
+                    if st.button("绘制聚合知识图谱", type="primary"):
+                        if not selected_titles:
+                            st.warning("请至少选择一篇文献！")
+                        else:
+                            # 提取选中的 paper_id 列表
+                            selected_pids = [papers_dict[t] for t in selected_titles]
+
+                            with st.spinner("正在生成宏观聚合网络图..."):
+                                # 注意：这里传入的是列表 selected_pids
+                                html = render_subgraph(selected_pids)
+                                if html:
+                                    import streamlit.components.v1 as components
+
+                                    components.html(html, height=620, scrolling=True)
+                                else:
+                                    st.info("这些文献关联的节点过少，暂无子图数据。")
+                else:
+                    st.info("该方向下暂无文献。")
+
+    except Exception as e:
+        st.error(f"图谱导航加载失败，请检查 Neo4j 是否启动：{e}")
     st.divider()
     st.subheader("RAG 问答")
     question = st.text_input("输入关于材料性能的问题",

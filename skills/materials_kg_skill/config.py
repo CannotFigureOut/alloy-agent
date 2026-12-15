@@ -51,7 +51,7 @@ class Settings:
         default_factory=lambda: Path(_env("PAPER_LIBRARY_DIR", "./paper_library") or "./paper_library")
     )
     pdf2md_skill_dir: Path | None = field(
-        default_factory=lambda: (Path(p) if (p := _env("PDF2MD_SKILL_DIR")) else None)
+        default_factory=lambda: (Path(_env("PDF2MD_SKILL_DIR")) if _env("PDF2MD_SKILL_DIR") else None)
     )
     chunk_size: int = field(default_factory=lambda: int(_env("CHUNK_SIZE", "1800") or 1800))
     chunk_overlap: int = field(default_factory=lambda: int(_env("CHUNK_OVERLAP", "200") or 200))
