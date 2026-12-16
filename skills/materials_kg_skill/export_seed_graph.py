@@ -50,7 +50,11 @@ def main():
             WHERE n:Literature OR n:Knowledge OR n:Material
                OR n:Property OR n:Value OR n:Process
             RETURN labels(n)[0] AS label,
-                   coalesce(n.paper_id, n.uid, n.name) AS key_value,
+                   CASE
+                       WHEN n:Literature THEN n.paper_id
+                       WHEN n:Knowledge THEN n.uid
+                       ELSE n.name
+                   END AS key_value,
                    properties(n) AS props
         """).data()
 
@@ -59,9 +63,17 @@ def main():
             WHERE (a:Literature OR a:Knowledge OR a:Material OR a:Property OR a:Value OR a:Process)
               AND (b:Literature OR b:Knowledge OR b:Material OR b:Property OR b:Value OR b:Process)
             RETURN labels(a)[0] AS start_label,
-                   coalesce(a.paper_id, a.uid, a.name) AS start_key,
+                   CASE
+                       WHEN a:Literature THEN a.paper_id
+                       WHEN a:Knowledge THEN a.uid
+                       ELSE a.name
+                   END AS start_key,
                    labels(b)[0] AS end_label,
-                   coalesce(b.paper_id, b.uid, b.name) AS end_key,
+                   CASE
+                       WHEN b:Literature THEN b.paper_id
+                       WHEN b:Knowledge THEN b.uid
+                       ELSE b.name
+                   END AS end_key,
                    type(r) AS rel_type,
                    properties(r) AS props
         """).data()

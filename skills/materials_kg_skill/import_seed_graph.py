@@ -91,11 +91,25 @@ def main():
     # 先建约束和索引，加速 MERGE 并保持与原作者一致
     try:
         ensure_indexes()
-        print("索引/约束已检查")
+        print("基础索引/约束已检查")
     except Exception as e:
-        print("索引创建跳过：", e)
+        print("基础索引创建跳过：", e)
+
+    extra_constraints = [
+        "CREATE CONSTRAINT ON (m:Material) ASSERT m.name IS UNIQUE",
+        "CREATE CONSTRAINT ON (p:Property) ASSERT p.name IS UNIQUE",
+        "CREATE CONSTRAINT ON (v:Value) ASSERT v.name IS UNIQUE",
+        "CREATE CONSTRAINT ON (pr:Process) ASSERT pr.name IS UNIQUE",
+    ]
 
     with driver.session(database=s.neo4j_database) as session:
+        for c in extra_constraints:
+            try:
+                session.run(c)
+                print("已创建/确认约束:", c)
+            except Exception as e:
+                print("约束跳过:", c, "->", str(e).splitlines()[0])
+
         if "--clear" in sys.argv:
             session.run("MATCH (n) DETACH DELETE n")
             print("已清空现有数据库")
@@ -150,6 +164,7 @@ def main():
             start_key = KEY_BY_LABEL[start_label]
             end_key = KEY_BY_LABEL[end_label]
             total = 0
+            total_rows = len(rows)
             for batch in chunks(rows, BATCH_SIZE):
                 cypher = f"""
                 UNWIND $rows AS row
@@ -160,9 +175,10 @@ def main():
                 """
                 session.run(cypher, rows=batch)
                 total += len(batch)
-            print(f"导入关系 {start_label}-[:{rel_type}]->{end_label}: {total}")
+                print(f"  进度 {start_label}-[:{rel_type}]->{end_label}: {total}/{total_rows}", flush=True)
+            print(f"导入关系 {start_label}-[:{rel_type}]->{end_label}: {total}", flush=True)
 
-    print("种子图谱导入完成")
+        print("种子图谱导入完成")
 
 
 if __name__ == "__main__":
