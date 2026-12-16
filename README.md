@@ -2,7 +2,7 @@
 
 面向新能源汽车铝合金设计的对话式智能体工作台。用户用自然语言描述场景、性能目标和约束，智能体读取全部已注册 Skill 的介绍，通过大模型理解任务并生成候选工作流。用户确认方案后，后端按步骤执行并显示进度。
 
-目前已实现前后端交互、模型设置、语义规划、Python/MCP 插件接口和 SQLite 持久化。六个领域 Skill 仍为占位接口，返回 `not_implemented`；框架运行完成不代表完成材料预测、优化或科学验证。
+目前已实现前后端交互、模型设置、语义规划、Python/MCP 插件接口和 SQLite 持久化。第 4 阶段已接入 AlloyPilot 性能预测，其他尚未接入的阶段返回 `not_implemented`。预测仅供候选筛选，需实验复核。
 
 ## 快速启动
 
@@ -78,7 +78,7 @@ MODEL_NAME=your-model-name
 | `requirements` | 服役需求建模 | 指令和输入输出 Schema 已预留 |
 | `composition` | 候选成分与元素约束 | 领域功能待实现 |
 | `microstructure` | 组织、相与表征方案 | 领域功能待实现 |
-| `performance` | 性能评估与证据来源 | 领域功能待实现 |
+| `performance` | 成分与工艺 → 抗拉、屈服、伸长率 | [已接入离线模型和调用示例](skills/performance/SKILL.md) |
 | `process` | 制备、工艺与质控 | 领域功能待实现 |
 | `decision` | 多目标决策与迭代 | 领域功能待实现 |
 | `alloy-literature-search` | 中英文文献检索、排序和可追溯原文 | 已实现；[安装与调用](skills/alloy-literature-search/SKILL.md) |

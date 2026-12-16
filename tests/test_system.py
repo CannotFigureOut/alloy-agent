@@ -22,7 +22,9 @@ def test_demo_two_rounds_and_memory_isolation(store):
     assert data['status']=='completed'
     assert len(data['result']['outputs'])==12
     assert {e['round'] for e in data['result']['outputs']}=={1,2}
-    assert all(e['result']['status']=='not_implemented' for e in data['result']['outputs'])
+    for step in data['result']['outputs']:
+        expected='needs_input' if step['skill_id']=='performance' else 'not_implemented'
+        assert step['result']['status']==expected
     assert store.memory(b)=={}
     assert store.memory(a)['requirements']['goals']=={}
     assert store.memory(a)['requirements']['scenario']==''
@@ -41,6 +43,7 @@ def test_schema_and_planned_contract():
     reg=Registry()
     assert len(reg.catalog())==7
     assert reg.items['alloy-literature-search']['status']=='ready'
+    assert reg.items['performance']['status']=='ready'
     assert 'instructions' not in reg.catalog()[0]
     with pytest.raises(ValidationError):asyncio.run(reg.execute('performance',{}))
     with pytest.raises(ValueError):request('test',goals={'tensile':100,'yield_strength':200,'elongation':101})

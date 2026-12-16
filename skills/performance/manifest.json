@@ -1,22 +1,15 @@
 {
   "id": "performance",
-  "name": "性能评估",
-  "description": "对抗拉、屈服与伸长率分别记录目标/预测/文献/实测及来源，分析强塑性冲突。",
-  "version": "0.1.0",
+  "name": "铝合金性能预测",
+  "description": "给定确定的铝合金成分和工艺，离线预测抗拉、屈服强度与伸长率，可按目标比较余量。仅成分粗筛需显式指定。无完整配方时请求补充。",
+  "version": "0.22.1",
   "stage": 4,
-  "status": "planned",
+  "status": "ready",
   "transport": "python",
-  "entrypoint": "app.example_plugin:handle",
+  "entrypoint": "skills.performance.engine:handle",
   "instructions": "SKILL.md",
   "input_schema": {
     "type": "object",
-    "required": [
-      "scenario",
-      "goals",
-      "message",
-      "round",
-      "previous"
-    ],
     "properties": {
       "scenario": {
         "type": "string"
@@ -48,9 +41,36 @@
       },
       "previous": {
         "type": "array"
+      },
+      "input": {
+        "type": "object",
+        "description": "一组 V21 平铺输入。元素用 wt%，完整模式另需 family、route、process、state，时效温度与时长成对填写。"
+      },
+      "mode": {
+        "enum": [
+          "full",
+          "chem"
+        ],
+        "description": "默认 full。chem 为仅成分粗筛。"
       }
     },
-    "additionalProperties": false
+    "additionalProperties": false,
+    "anyOf": [
+      {
+        "required": [
+          "scenario",
+          "goals",
+          "message",
+          "round",
+          "previous"
+        ]
+      },
+      {
+        "required": [
+          "input"
+        ]
+      }
+    ]
   },
   "output_schema": {
     "type": "object",

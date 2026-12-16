@@ -33,6 +33,13 @@ async def run_workflow(store,registry,rid,request,mode=None):
                 context={'memory':previous,'history':history,'current_round':round_no,'recent_outputs':outputs[-6:],'skill_result':result,'execution_payload':payload}
                 if backend:
                     note=await backend.stage(request,context,registry,skill_id,emit)
+                elif skill_id=='performance' and result['status']=='needs_input':
+                    note=result['warnings'][0]
+                elif skill_id=='performance' and result['status']=='ok':
+                    pred=result['data']['pred']
+                    note=(f"抗拉强度 {pred['UTS']:.2f} MPa，屈服强度 {pred['YS']:.2f} MPa，"
+                          f"伸长率 {pred['EL']:.2f}%。模型预测，未经实验验证。"
+                          + ' '.join(result['warnings']))
                 else:
                     note=f'第 {round_no} 轮 · {title}：已加载接口与指令；领域功能待接入。'
                     if skill_id=='requirements' and request['goals']:
@@ -45,6 +52,15 @@ async def run_workflow(store,registry,rid,request,mode=None):
         pending=any(o['result']['status']=='not_implemented' for o in outputs)
         conclusion='工作流执行结束；部分领域 Skill 尚未实现，不能判定材料达标。' if pending else '已完成所选工作流，请结合各阶段证据审查结果。'
         summary={'mode':mode,'requirements':{'message':request['message'],'scenario':request['scenario'],'goals':request['goals']},'outputs':outputs,'conclusion':conclusion,'next_steps':['实现至少三个候选成分及元素约束校验','接入有来源的组织、性能与工艺模型','用两轮真实候选和评估结果进行透明排序']}
+        predictions=[o for o in outputs if o['skill_id']=='performance']
+        if predictions:
+            last=predictions[-1]
+            if last['result']['status']=='needs_input':
+                summary.update(conclusion=last['result']['warnings'][0],next_steps=['补充确定的成分与工艺后重新预测'])
+            elif last['result']['status']=='ok':
+                summary['next_steps']=['核对模型适用范围、成分单位与热处理条件','以同工艺、同标距拉伸试验复核三项预测']
+                if len(predictions)==len(outputs):
+                    summary['conclusion']=last['note']
         store.remember(sid,'last_summary',{'run_id':rid,'mode':mode,'scenario':request['scenario'],'rounds':request['rounds'],'conclusion':summary['conclusion']})
         store.message(sid,'assistant',summary['conclusion'])
         store.finish(rid,summary)
