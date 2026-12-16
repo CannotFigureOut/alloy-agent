@@ -82,8 +82,11 @@ MODEL_NAME=your-model-name
 | `process` | 制备、工艺与质控 | 领域功能待实现 |
 | `decision` | 多目标决策与迭代 | 领域功能待实现 |
 | `alloy-literature-search` | 中英文文献检索、排序和可追溯原文 | 已实现；[安装与调用](skills/alloy-literature-search/SKILL.md) |
+| `alloy-database-query` | 结构化数据库取数：查询规格 → SQL，返回数值、样本量与逐条出处 | 已实现；[安装与调用](skills/alloy-database-query/SKILL.md) |
 
 插件通过 `manifest.json` 注册，按需加载 `SKILL.md`，执行前后校验 JSON Schema。支持服务端配置的 Python 入口和 MCP 工具；请求不能任意指定模块或脚本。模型分析须区分目标、预测、文献与实测，不得将占位结果描述为真实材料验证。
+
+`alloy-database-query` 读取仓库内只读副本 `data/alloy.db`（课程数据集 `铝合金数据查询_第2组_20261211/alloy.db` 的逐字节副本，sha256 `250d9acd…0788`），因此不依赖外部目录；换数据时覆盖该文件，或用环境变量 `ALLOY_QUERY_DB`、`connection.local.json` 的 `db_path` 指向外部数据库。模型只需给出查询规格（如 `{"kind":"property","property":"抗拉强度","agg":"avg","brand":"6082"}`）或直接给中文问题，SQL 由插件编译并只读执行。
 
 ## 目录
 
@@ -98,7 +101,9 @@ app/mcp_bridge.py    MCP stdio / Streamable HTTP 客户端
 app/mcp_server.py    MCP 接口演示服务
 app/storage.py       SQLite 会话、消息、方案、记忆与轨迹
 app/static/          对话界面、模型设置弹窗与插件侧栏
-skills/              六个领域 Skill 及独立封装的文献检索 Skill
+skills/              六个领域 Skill 及独立封装的文献检索、数据库查询 Skill
+data/alloy.db        材料数据集（只读，随仓库提交，供数据库查询 Skill 使用）
+data/app.db          应用运行库（会话/记忆/运行轨迹，本地生成，不入库）
 tests/               工作流、模型设置与语义规划测试
 ```
 
@@ -132,7 +137,7 @@ Node.js 仅用于可选的前端语法检查。测试包含模拟模型响应的
 
 当前为本机单用户原型，无身份认证，模型设置接口可以修改服务端 `.env`，应仅在可信本地环境使用。工作流单会话互斥、最多四个会话同时执行，任务由当前进程管理。服务重启后遗留运行标记为失败，不支持从中断节点恢复。
 
-默认数据库为 `data/alloy.db`，可通过 `DATABASE_PATH` 配置。清空记忆删除当前会话消息与记忆，运行历史和方案仍保留。模型通过界面保存后即时生效；修改插件、其他环境配置或应用代码后需重启服务。
+应用运行库（会话/记忆/运行轨迹）默认在 `data/app.db`，可通过 `DATABASE_PATH` 配置；`data/alloy.db` 是给插件查的材料数据集，两者不要混用（`data/app.db*` 已被 `.gitignore` 忽略）。清空记忆删除当前会话消息与记忆，运行历史和方案仍保留。模型通过界面保存后即时生效；修改插件、其他环境配置或应用代码后需重启服务。
 
 
 ## 知识图谱与智能检索

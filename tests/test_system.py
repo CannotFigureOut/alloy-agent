@@ -39,7 +39,7 @@ def test_demo_two_rounds_and_memory_isolation(store):
 
 def test_schema_and_planned_contract():
     reg=Registry()
-    assert len(reg.catalog())==8
+    assert len(reg.catalog()) == 9
     assert reg.items['alloy-literature-search']['status']=='ready'
     assert reg.items['materials-knowledge-graph']['status']=='ready'
     assert 'instructions' not in reg.catalog()[0]
@@ -105,7 +105,7 @@ def test_api_roundtrip_and_invalid_input(tmp_path,monkeypatch):
     with TestClient(main.app) as client:
         assert client.get('/').status_code==200
         catalog=client.get('/api/skills').json()
-        assert len(catalog)==8
+        assert len(catalog) == 9
         assert next(skill for skill in catalog if skill['id']=='alloy-literature-search')['status']=='ready'
         assert next(skill for skill in catalog if skill['id']=='materials-knowledge-graph')['status']=='ready'
         sid=client.post('/api/sessions',json={'title':'API test'}).json()['id']

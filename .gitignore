@@ -2,6 +2,8 @@
 .env
 __pycache__/
 .pytest_cache/
-data/*.db*
 node_modules/
 .DS_Store
+
+# 应用运行库（会话/记忆），只有 data/alloy.db 材料数据集入库
+data/app.db*

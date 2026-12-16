@@ -5,7 +5,7 @@ ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / '.env')
 MODE = os.getenv('AGENT_MODE', 'demo')
 MODEL = os.getenv('MODEL', 'gemini-2.5-flash')
-DB = Path(os.getenv('DATABASE_PATH', str(ROOT / 'data/alloy.db')))
+DB = Path(os.getenv('DATABASE_PATH', str(ROOT / 'data/app.db')))
 TIMEOUT = float(os.getenv('MODEL_TIMEOUT_SECONDS', '90'))
 
 from dataclasses import dataclass
