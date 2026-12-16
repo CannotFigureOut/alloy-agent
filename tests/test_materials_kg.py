@@ -139,3 +139,21 @@ def test_graph_snapshot_is_json_ready(monkeypatch):
     }]
     assert result["stats"] == {"Knowledge": 1, "Literature": 1}
     assert result["truncated"] is False
+
+
+def test_graph_endpoint_reports_missing_configuration(monkeypatch):
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from skills.materials_kg_skill import visualization
+
+    monkeypatch.setattr(
+        visualization, "get_settings",
+        lambda refresh=False: SimpleNamespace(neo4j_configured=False, neo4j_database=None),
+    )
+    response = TestClient(app).get("/api/knowledge-graph")
+
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert "未配置" in detail and "NEO4J_PASSWORD" in detail
+    assert "已启动" not in detail

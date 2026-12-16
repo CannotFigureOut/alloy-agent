@@ -34,10 +34,12 @@ def skills():return registry.catalog()
 @app.get('/api/knowledge-graph')
 def knowledge_graph(limit:int=Query(500,ge=1,le=1000)):
     """Expose a read-only Neo4j snapshot for the built-in graph viewer."""
-    from skills.materials_kg_skill.visualization import graph_snapshot
+    from skills.materials_kg_skill.visualization import graph_snapshot,Neo4jNotConfigured
     try:return graph_snapshot(limit)
     except (ImportError,ModuleNotFoundError):
         raise HTTPException(503,'知识图谱缺少运行依赖') from None
+    except Neo4jNotConfigured:
+        raise HTTPException(503,'知识图谱未配置 Neo4j 连接：请在 .env 填写 NEO4J_PASSWORD（可参照 .env.example）') from None
     except Exception:
         raise HTTPException(503,'知识图谱暂时不可用，请确认 Neo4j 已启动') from None
 @app.post('/api/sessions',status_code=201)

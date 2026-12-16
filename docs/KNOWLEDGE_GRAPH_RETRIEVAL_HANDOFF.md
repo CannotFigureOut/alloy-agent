@@ -17,9 +17,15 @@
 
 ## 依赖
 
-核心知识图谱与 PDF 解析依赖已写入 `pyproject.toml`。GraphRAG 是可选功能，可用：
+核心知识图谱与 PDF 解析依赖已写入 `pyproject.toml`，并由 `uv.lock` 锁定：
 
-`uv sync --extra graphrag`
+| 用途 | 包 | 声明位置 |
+|---|---|---|
+| Neo4j 驱动（图谱读取、写入） | `neo4j>=5,<7` | `[project].dependencies`，`uv sync` 默认安装 |
+| GraphRAG 建图（可选） | `neo4j-graphrag>=1,<2` | `[project.optional-dependencies].graphrag`，需 `uv sync --extra graphrag` |
+| 测试 | `pytest>=9.2.0` | `[dependency-groups].dev`，`uv sync` 默认安装 |
+
+注意：`uv` 只能安装 Python 驱动，**Neo4j 服务端本体不在 `uv.lock` 里**，需要单独安装并启动（Homebrew `neo4j` 公式、Neo4j Desktop 或 Docker 镜像），并确保 `NEO4J_URI` 指向的服务端口（默认 7687）可连通。
 
 GraphRAG 还需要一个兼容 OpenAI Embeddings 的服务，通过 `EMBEDDING_BASE_URL` 和 `EMBEDDING_MODEL` 配置。DeepSeek 对话 API 不能直接替代 embeddings 服务。
 
@@ -39,6 +45,16 @@ GraphRAG 还需要一个兼容 OpenAI Embeddings 的服务，通过 `EMBEDDING_B
 `uv run --no-sync python -m pytest -q tests`
 
 当前验证结果：28 passed。若直接运行整个仓库的 pytest，需要为智能检索 Skill 的独立 runtime 设置其测试路径；宿主测试与 Skill runtime 测试是两套环境。
+
+## 故障排查
+
+界面「材料知识图谱工作台」显示不可用时，按返回的 503 文案区分原因：
+
+| 文案 | 原因 | 处理 |
+|---|---|---|
+| 知识图谱缺少运行依赖 | 缺少 Python 包 | `uv sync --extra graphrag` |
+| 知识图谱未配置 Neo4j 连接 | `NEO4J_PASSWORD` 为空 | 在 `.env` 填写 `NEO4J_URI` / `NEO4J_USER` / `NEO4J_PASSWORD` |
+| 知识图谱暂时不可用，请确认 Neo4j 已启动 | 已配置但连不上服务 | 启动 Neo4j 服务，确认 7687 端口可连通 |
 
 ## 主要宿主适配文件
 

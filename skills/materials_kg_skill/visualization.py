@@ -7,6 +7,10 @@ from typing import Any
 from .config import get_driver, get_settings
 
 
+class Neo4jNotConfigured(RuntimeError):
+    """连接参数缺失（不是服务未启动），调用方据此给出不同的提示。"""
+
+
 GRAPH_CYPHER = """
 MATCH (source)-[relationship]->(target)
 RETURN elementId(source) AS source_id,
@@ -47,7 +51,7 @@ def graph_snapshot(limit: int = 500) -> dict[str, Any]:
 
     settings = get_settings(refresh=True)
     if not settings.neo4j_configured:
-        raise RuntimeError("Neo4j 尚未配置")
+        raise Neo4jNotConfigured("Neo4j 尚未配置：缺少 NEO4J_URI 或 NEO4J_PASSWORD")
 
     driver = get_driver()
     driver.verify_connectivity()
