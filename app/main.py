@@ -31,6 +31,28 @@ def config():
     return {'mode':mode,'model':settings.model_settings.model_name if mode=='openai' else MODEL if mode=='google' else '本地流程演示','domain':'新能源汽车用铝合金'}
 @app.get('/api/skills')
 def skills():return registry.catalog()
+@app.get('/api/skills/{skill_id}')
+def skill_detail(skill_id:str):
+    if skill_id not in registry.items:raise HTTPException(404,'Skill 不存在')
+    item=registry.items[skill_id]
+    meta={k:item.get(k) for k in ('id','name','description','stage','status','transport','version')}
+    return {**meta,**registry.detail(skill_id)}
+@app.post('/api/sessions',status_code=201)
+def session(body:NewSession):return {'id':store.session(body.title)}
+@app.get('/api/sessions')
+def sessions():return store.sessions()
+def check(sid):
+    if not store.exists(sid):raise HTTPException(404,'会话不存在')
+@app.get('/api/sessions/{sid}')
+def session_detail(sid:str):
+    check(sid)
+    return {'memory':store.memory(sid),'messages':store.history(sid,100),'runs':store.runs(sid),'plans':store.pending_plans(sid)}
+@app.delete('/api/sessions/{sid}/memory')
+def clear(sid:str):
+    check(sid)
+    if sid in tasks:raise HTTPException(409,'请等待当前会话运行完成')
+    store.clear_memory(sid)
+    return {'ok':True}
 @app.get('/api/knowledge-graph')
 def knowledge_graph(limit:int=Query(500,ge=1,le=1000)):
     """Expose a read-only Neo4j snapshot for the built-in graph viewer."""
