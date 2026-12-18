@@ -3,6 +3,8 @@ from pathlib import Path
 from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / '.env')
+# 论文库随 Skill 包分发；默认值 "./paper_library" 相对进程工作目录解析会指向不存在的目录。
+os.environ.setdefault('PAPER_LIBRARY_DIR', str(ROOT / 'skills' / 'materials_kg_skill' / 'paper_library'))
 MODE = os.getenv('AGENT_MODE', 'demo')
 MODEL = os.getenv('MODEL', 'gemini-2.5-flash')
 DB = Path(os.getenv('DATABASE_PATH', str(ROOT / 'data/app.db')))
