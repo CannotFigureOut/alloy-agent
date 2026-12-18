@@ -13,15 +13,15 @@ class Neo4jNotConfigured(RuntimeError):
 
 GRAPH_CYPHER = """
 MATCH (source)-[relationship]->(target)
-RETURN elementId(source) AS source_id,
+RETURN id(source) AS source_id,
        head(labels(source)) AS source_kind,
        coalesce(source.name, source.title, source.statement,
-                source.paper_id, source.uid, elementId(source)) AS source_label,
+                source.paper_id, source.uid, toString(id(source))) AS source_label,
        coalesce(source.paper_id, '') AS source_paper_id,
-       elementId(target) AS target_id,
+       id(target) AS target_id,
        head(labels(target)) AS target_kind,
        coalesce(target.name, target.title, target.statement,
-                target.paper_id, target.uid, elementId(target)) AS target_label,
+                target.paper_id, target.uid, toString(id(target))) AS target_label,
        coalesce(target.paper_id, '') AS target_paper_id,
        type(relationship) AS relationship_type
 ORDER BY source_kind, source_label, relationship_type, target_label

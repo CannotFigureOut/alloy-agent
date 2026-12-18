@@ -107,6 +107,9 @@ def test_graph_snapshot_is_json_ready(monkeypatch):
         def run(self, query, **params):
             if "count(r)" in query:
                 return Result([Record(count=1)])
+            assert "id(source)" in query
+            assert "id(target)" in query
+            assert "elementId" not in query
             assert params == {"limit": 500}
             return Result([Record(
                 source_id="literature-1", source_kind="Literature",
