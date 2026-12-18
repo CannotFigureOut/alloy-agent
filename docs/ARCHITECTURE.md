@@ -49,6 +49,8 @@ L1 不读取其他 Skill 的正文；详细说明延迟至阶段触发。Google 
 
 领域插件缺省为 planned，返回 not_implemented；示例 MCP 服务仅验证协议与契约。当前 MCP 经过 Registry 桥接到控制器，ADK 通过受控函数工具读取结果，没有直接把整个 MCP 服务暴露给模型。
 
+两个 ready 插件（`alloy-literature-search`、`alloy-database-query`）不由固定六阶段调用，而是通过 Registry 的 `execute` 接口或插件自带 CLI 单独使用；它们把查询编译放在插件内部，模型只提供结构化参数，见 `docs/SKILLS.md` 的“检索型插件”。`alloy-database-query` 读取仓库根目录的 `data/alloy.db`（应用自身运行库在 `data/app.db`），可用 `ALLOY_QUERY_DB` 覆盖。
+
 ## 5. 后续多目标决策建议（尚未实现）
 
 先硬筛抗拉 >320 MPa、屈服 >180 MPa、伸长率 >12% 以及成分/工艺约束；对未评估的指标标记 unknown，不把缺失值当作零或达标。对已验证可行候选，用公开的指标归一化、用户权重和成本/工艺风险惩罚评分，并保留 Pareto 非支配候选。第二轮针对第一轮的性能短板调整成分或热处理，再重新评估。不同来源、工艺状态和测试条件不可直接混为同一评分。

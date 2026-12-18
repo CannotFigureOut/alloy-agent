@@ -249,3 +249,12 @@ python -m streamlit run app.py
 - `neo4j-graphrag` 的 `SimpleKGPipeline` 处于实验阶段，已封装为可选后端；默认路径不依赖它。
 - 不要在 `SKILL.md`、代码或提交到 GitHub 的文件中写入真实密钥；统一使用 `.env`。
 - 严禁上传 `.env`、`.venv/`、`.venv-mineru/`、`.workbuddy/`、`__pycache__/`、`lib/`、`temp_mineru_*`、`_batch_ingest*`、`_watchdog*` 等本地文件。
+- `neo4j-graphrag` 的 `SimpleKGPipeline` 处于实验阶段（当前 API 为 `from_file` + `schema`，旧的 `from_pdf` / `entities` 已弃用），已封装为可选后端；默认路径不依赖它，更轻量且能精确控制文献回溯。
+
+## Alloy Agent 集成与文献库同步
+
+- 主程序入口：`skills.materials_kg_skill.integration:handle`
+- 增量建图入口：`skills.materials_kg_skill.library_sync:sync_library`
+- 默认文献源：`skills/alloy-literature-search/runtime/sources/*.md`
+- 同步器用来源 SHA-256 跳过未变化文献，支持 `dry_run`、`limit`、`force` 和失败继续。
+- 真实密钥、Neo4j 密码和数据库文件不得进入 Git；这些属于各部署环境配置。

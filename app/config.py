@@ -5,7 +5,7 @@ ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / '.env')
 MODE = os.getenv('AGENT_MODE', 'demo')
 MODEL = os.getenv('MODEL', 'gemini-2.5-flash')
-DB = Path(os.getenv('DATABASE_PATH', str(ROOT / 'data/alloy.db')))
+DB = Path(os.getenv('DATABASE_PATH', str(ROOT / 'data/app.db')))
 TIMEOUT = float(os.getenv('MODEL_TIMEOUT_SECONDS', '90'))
 
 from dataclasses import dataclass
@@ -33,7 +33,7 @@ def save_model_settings(settings):
     os.close(fd)
     temp = Path(name)
     try:
-        temp.write_text(path.read_text() if path.exists() else '', encoding='utf-8')
+        temp.write_text(path.read_text(encoding='utf-8') if path.exists() else '', encoding='utf-8')
         for key, value in {'MODEL_BASE_URL': settings.base_url, 'MODEL_API_KEY': settings.api_key,
                            'MODEL_NAME': settings.model_name, 'AGENT_MODE': 'openai'}.items():
             set_key(str(temp), key, value)

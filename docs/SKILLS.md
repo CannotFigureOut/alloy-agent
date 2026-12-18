@@ -60,6 +60,21 @@ async def handle(payload: dict) -> dict:
 
 状态为 ok 也必须提供真实来源；基础框架只校验结构，不能自动验证来源真伪。领域开发者还应校验元素总质量分数、输入适用域、候选数量、来源和单位。运行耗时较长的同步计算应使用 asyncio.to_thread 或独立任务服务，避免阻塞事件循环。
 
+## 检索型插件：用查询规格代替手写 SQL
+
+`alloy-literature-search` 和 `alloy-database-query` 是两个已实现的 ready 插件，共同点是**把“生成查询”从模型手里收回插件**：模型只输出结构化规格（`query`）或中文原句（`question`），插件负责编译 SQL、执行和补出处，因此一次调用即可拿到正确数值。
+
+`alloy-database-query` 的实现要点可复用到其他结构化数据源：
+
+1. **白名单字段**：`query` 只接受 `data-dictionary.md` 中列出的字段，未知字段直接 `UnknownSpecField`，避免拼写错误被静默忽略后算出错误结果。
+2. **正确口径内置在编译层**：默认查室温视图 `v_性能_室温`（而不是混入高温记录的 `v_性能`），硬度不指定单位时自动按单位分组，牌号默认前缀匹配并提示 `brand_match=family` 的差异。
+3. **只读执行**：`sqlite3` 以 `mode=ro` 打开，`PRAGMA query_only=ON`，authorizer 白名单限制表/视图/函数，配合语句超时；`sql` 模式是逃逸口，规格表达不了时才用。
+4. **结果自带证据与告警**：`evidence` 给出文献编号/出处，`warnings` 说明样本量、口径、单位与溯源强度；空结果显式告警“数据库中没有该数据”，不允许模型补空。
+5. **数据随仓库走**：默认读取仓库根目录 `data/alloy.db`（随仓库提交，约 956 KB），可用环境变量 `ALLOY_QUERY_DB` 或 `connection.local.json` 的 `db_path` 指向外部数据库；应用自身运行库在 `data/app.db`，不进版本库。
+
+`status=error` 时返回错误码（`UnknownBrand`、`TextParameter`、`SqlRejected`…）和 `hint`，模型据此在一次重试内修正，而不是猜一个数字。
+
+
 ## MCP stdio 接入
 
 把 performance manifest 改为 ready/mcp，增加：

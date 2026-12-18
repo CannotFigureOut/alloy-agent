@@ -319,7 +319,7 @@ def main() -> int:
             if not ok:
                 print(f"  - {name} {detail}")
         return 1
-    print("全部通过 ✅  真实 PDF 的表格/图片验证请运行 examples/check_parsing.py")
+    print("全部通过 [OK]  真实 PDF 的表格/图片验证请运行 examples/check_parsing.py")
     return 0
 
 
