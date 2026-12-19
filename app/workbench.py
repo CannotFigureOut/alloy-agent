@@ -79,6 +79,23 @@ class SyncRequest(BaseModel):
     dry_run: bool = False
 
 
+class GraphSubgraphRequest(BaseModel):
+    paper_ids: list[str] = Field(min_length=1, max_length=200)
+    limit: int = Field(500, ge=1, le=1000)
+
+    @field_validator("paper_ids")
+    @classmethod
+    def clean_paper_ids(cls, value):
+        cleaned = [
+            item.strip() for item in value if isinstance(item, str) and item.strip()
+        ]
+        if not cleaned:
+            raise ValueError("至少选择一篇文献")
+        if len(cleaned) > 200:
+            raise ValueError("最多选择 200 篇文献")
+        return list(dict.fromkeys(cleaned))
+
+
 def _safe_paper_id(value: str) -> str:
     value = value.strip()
     if not PAPER_ID_RE.fullmatch(value) or value in {".", ".."}:
@@ -291,15 +308,31 @@ def _literature_stats() -> dict:
     source_dir = LITERATURE_ROOT / "sources"
     markdown = list(source_dir.glob("*.md")) if source_dir.is_dir() else []
     pdfs = list(source_dir.glob("*.pdf")) if source_dir.is_dir() else []
+    markdown_lfs_missing = sum(_is_lfs_pointer(path) for path in markdown)
     pdf_lfs_missing = sum(_is_lfs_pointer(path) for path in pdfs)
     database = LITERATURE_ROOT / "data" / "alloy_literature.sqlite"
+    database_lfs_missing = _is_lfs_pointer(database)
+    database_ready = database.is_file() and not database_lfs_missing
+    try:
+        module = importlib.import_module(
+            "skills.alloy-literature-search.alloy_literature_search"
+        )
+        runtime_issues = module.runtime_issues(LITERATURE_ROOT)
+    except Exception as exc:  # status endpoint should still render the rest
+        runtime_issues = [f"无法检查运行资源：{exc}"]
     return {
         "markdown_count": len(markdown),
+        "markdown_lfs_missing": markdown_lfs_missing,
         "pdf_count": len(pdfs) - pdf_lfs_missing,
         "pdf_total_count": len(pdfs),
         "pdf_lfs_missing": pdf_lfs_missing,
-        "database_ready": database.is_file(),
-        "database_size_mb": round(database.stat().st_size / 1024 / 1024, 1) if database.is_file() else 0,
+        "database_ready": database_ready,
+        "database_lfs_missing": database_lfs_missing,
+        "database_size_mb": round(database.stat().st_size / 1024 / 1024, 1)
+        if database_ready
+        else 0,
+        "runtime_ready": not runtime_issues,
+        "runtime_issues": runtime_issues,
         "catalog_url": "/api/workbench/literature/catalog",
     }
 
@@ -324,10 +357,11 @@ def literature_source(paper_id: str, kind: Literal["markdown", "pdf"]):
     path = (LITERATURE_ROOT / "sources" / f"{pid}{suffix}").resolve()
     if path.parent != (LITERATURE_ROOT / "sources").resolve() or not path.is_file():
         raise HTTPException(404, f"未找到 {pid} 的{kind}文件")
-    if kind == "pdf" and _is_lfs_pointer(path):
+    if _is_lfs_pointer(path):
+        label = "原 PDF" if kind == "pdf" else "Markdown 原文"
         raise HTTPException(
             503,
-            "原 PDF 尚未由 Git LFS 下载；网络恢复后请在仓库运行 git lfs pull。",
+            f"{label}尚未由 Git LFS 下载；网络恢复后请在仓库运行 git lfs pull。",
         )
     media = "text/markdown; charset=utf-8" if kind == "markdown" else "application/pdf"
     return FileResponse(path, media_type=media, filename=path.name if kind == "markdown" else None)
@@ -342,6 +376,52 @@ def knowledge_graph_query(body: GraphQueryRequest):
         return rag_query(body.question, top_k=body.top_k, include_context=True)
     except Exception as exc:
         raise _skill_error(exc, "知识图谱问答失败") from None
+
+
+@router.get("/knowledge-graph/navigation/perspectives")
+def knowledge_graph_perspectives():
+    try:
+        from skills.materials_kg_skill.visualization import list_perspectives
+
+        return {"perspectives": list_perspectives()}
+    except Exception as exc:
+        raise _skill_error(exc, "读取知识图谱视角失败") from None
+
+
+@router.get("/knowledge-graph/navigation/directions")
+def knowledge_graph_directions(perspective: str = Query(min_length=1, max_length=200)):
+    perspective = perspective.strip()
+    try:
+        from skills.materials_kg_skill.visualization import list_directions
+
+        return {
+            "perspective": perspective,
+            "directions": list_directions(perspective),
+        }
+    except Exception as exc:
+        raise _skill_error(exc, "读取研究方向失败") from None
+
+
+@router.get("/knowledge-graph/navigation/papers")
+def knowledge_graph_papers(direction: str = Query(min_length=1, max_length=200)):
+    direction = direction.strip()
+    try:
+        from skills.materials_kg_skill.visualization import list_papers
+
+        papers = list_papers(direction)
+        return {"direction": direction, "count": len(papers), "papers": papers}
+    except Exception as exc:
+        raise _skill_error(exc, "读取方向文献失败") from None
+
+
+@router.post("/knowledge-graph/navigation/subgraph")
+def knowledge_graph_subgraph(body: GraphSubgraphRequest):
+    try:
+        from skills.materials_kg_skill.visualization import subgraph_snapshot
+
+        return subgraph_snapshot(body.paper_ids, body.limit)
+    except Exception as exc:
+        raise _skill_error(exc, "绘制聚合知识图谱失败") from None
 
 
 @router.post("/knowledge-graph/indexes")

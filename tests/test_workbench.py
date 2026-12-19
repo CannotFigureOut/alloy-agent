@@ -20,6 +20,8 @@ def _temp_library(monkeypatch, tmp_path):
 
 
 def test_literature_stats_exposes_bundled_library():
+    from app import workbench
+
     response = client.get("/api/workbench/literature/stats")
     assert response.status_code == 200
     data = response.json()
@@ -27,7 +29,11 @@ def test_literature_stats_exposes_bundled_library():
     assert data["pdf_total_count"] > 0
     assert data["pdf_lfs_missing"] > 0
     assert data["pdf_count"] + data["pdf_lfs_missing"] == data["pdf_total_count"]
-    assert data["database_ready"] is True
+    database = workbench.LITERATURE_ROOT / "data" / "alloy_literature.sqlite"
+    database_lfs_missing = workbench._is_lfs_pointer(database)
+    assert data["database_ready"] is (database.is_file() and not database_lfs_missing)
+    assert data["database_lfs_missing"] is database_lfs_missing
+    assert data["runtime_ready"] is (not data["runtime_issues"])
     assert data["catalog_url"] == "/api/workbench/literature/catalog"
 
 
@@ -96,6 +102,18 @@ def test_lfs_pointer_pdf_is_reported_unavailable(monkeypatch, tmp_path):
     response = client.get("/api/workbench/literature/source/P001/pdf")
     assert response.status_code == 503
     assert "git lfs pull" in response.json()["detail"]
+
+    (source_dir / "P001.md").write_text(
+        "version https://git-lfs.github.com/spec/v1\n"
+        "oid sha256:0123456789abcdef\n"
+        "size 123456\n",
+        encoding="utf-8",
+    )
+    markdown = client.get("/api/workbench/literature/source/P001/markdown")
+    assert markdown.status_code == 503
+    assert "git lfs pull" in markdown.json()["detail"]
+    assert stats.json()["runtime_ready"] is False
+    assert stats.json()["runtime_issues"]
 
 
 def test_search_marks_lfs_pdf_unavailable(monkeypatch, tmp_path):
@@ -175,6 +193,72 @@ def test_graph_query_calls_public_skill_api(monkeypatch):
     assert response.status_code == 200
     assert response.json()["answer"] == "图谱回答"
     assert response.json()["question"] == "6082 的强度？"
+
+
+def test_graph_navigation_endpoints_forward_to_skill(monkeypatch):
+    from skills.materials_kg_skill import visualization
+
+    monkeypatch.setattr(visualization, "list_perspectives", lambda: ["工艺设计"])
+    monkeypatch.setattr(visualization, "list_directions", lambda perspective: [f"{perspective}-方向"])
+    monkeypatch.setattr(
+        visualization,
+        "list_papers",
+        lambda direction: [{"paper_id": "P001", "title": "示例文献"}],
+    )
+    captured = {}
+
+    def fake_subgraph(paper_ids, limit):
+        captured["args"] = (paper_ids, limit)
+        return {
+            "nodes": [],
+            "links": [],
+            "stats": {},
+            "shown_relationships": 0,
+            "total_relationships": 0,
+            "truncated": False,
+            "paper_ids": paper_ids,
+        }
+
+    monkeypatch.setattr(visualization, "subgraph_snapshot", fake_subgraph)
+
+    assert client.get("/api/workbench/knowledge-graph/navigation/perspectives").json() == {
+        "perspectives": ["工艺设计"]
+    }
+    assert client.get(
+        "/api/workbench/knowledge-graph/navigation/directions",
+        params={"perspective": " 工艺设计 "},
+    ).json() == {"perspective": "工艺设计", "directions": ["工艺设计-方向"]}
+    papers = client.get(
+        "/api/workbench/knowledge-graph/navigation/papers",
+        params={"direction": "焊接工艺"},
+    ).json()
+    assert papers["count"] == 1
+    assert papers["papers"][0]["paper_id"] == "P001"
+
+    response = client.post(
+        "/api/workbench/knowledge-graph/navigation/subgraph",
+        json={"paper_ids": [" P001 ", "P001", "P002"], "limit": 100},
+    )
+    assert response.status_code == 200
+    assert captured["args"] == (["P001", "P002"], 100)
+
+    invalid = client.post(
+        "/api/workbench/knowledge-graph/navigation/subgraph",
+        json={"paper_ids": ["  "], "limit": 100},
+    )
+    assert invalid.status_code == 422
+
+
+def test_graph_navigation_reports_missing_neo4j(monkeypatch):
+    from skills.materials_kg_skill import visualization
+
+    def missing():
+        raise visualization.Neo4jNotConfigured("Neo4j 尚未配置：缺少 NEO4J_PASSWORD")
+
+    monkeypatch.setattr(visualization, "list_perspectives", missing)
+    response = client.get("/api/workbench/knowledge-graph/navigation/perspectives")
+    assert response.status_code == 503
+    assert "NEO4J_PASSWORD" in response.json()["detail"]
 
 
 def test_status_is_redacted(monkeypatch):

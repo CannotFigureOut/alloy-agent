@@ -17,6 +17,9 @@ class Registry:
             self.items[data['id']]={**data,'_dir':path.parent}
     def catalog(self):
         return [{k:v for k,v in s.items() if k in ['id','name','description','stage','status','transport','version']} for s in self.items.values()]
+    def timeout(self,skill_id):
+        value=self.items[skill_id].get('timeout_seconds')
+        return float(value) if isinstance(value,(int,float)) and not isinstance(value,bool) and value>0 else None
     def detail(self,skill_id):
         s=self.items[skill_id]
         path=(s['_dir']/s['instructions']).resolve()

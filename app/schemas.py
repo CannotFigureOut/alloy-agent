@@ -12,12 +12,17 @@ class RunInput(BaseModel):
     scenario: Literal['防撞梁', '电池壳体', '车身结构件'] | None = None
     goals: Goals | None = None
     rounds: int = Field(2, ge=2, le=3)
+    silent: bool = Field(False, description='重新规划时不重复写入用户消息')
 
 class NewSession(BaseModel):
     title: str = Field('铝合金设计会话', min_length=1, max_length=100)
 
 class PlanConfirmation(BaseModel):
     candidate_id: str = Field(min_length=1,max_length=100)
+
+class RunResume(BaseModel):
+    action: Literal['retry', 'skip'] = 'retry'
+    timeout_seconds: float | None = Field(None, gt=0, le=3600)
 
 class ModelConfiguration(BaseModel):
     base_url: str = Field(min_length=1,max_length=2000)

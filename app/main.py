@@ -1,10 +1,13 @@
 import asyncio
+import logging
+import time
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 from .config import ROOT, DB, MODE, MODEL
-from .schemas import RunInput, NewSession, PlanConfirmation, ModelConfiguration
+from .schemas import RunInput, NewSession, PlanConfirmation, ModelConfiguration, RunResume
 from .storage import Store
 from .registry import Registry
 from .workflow import run_workflow
@@ -13,13 +16,46 @@ from .workbench import router as workbench_router
 store=Store(DB)
 registry=Registry()
 tasks={}
+run_tasks={}
+cancel_requested=set()
+background_tasks={}
+ready_backgrounds={}
+PLAN_TIMEOUT=90
+GENERIC_TITLES={'材料设计对话','新对话','铝合金设计会话'}
+logger=logging.getLogger(__name__)
+
+class SessionRename(BaseModel):
+    title: str = Field(min_length=1, max_length=100)
+
+def derive_title(message):
+    text=' '.join((message or '').split()).lstrip('#>-* ')
+    if not text:return '材料设计对话'
+    return text[:22]+('…' if len(text)>22 else '')
+
+def auto_title(sid,message):
+    current=store.title(sid)
+    if current is None or not current.strip() or current in GENERIC_TITLES:
+        store.rename_session(sid,derive_title(message))
+
 @asynccontextmanager
 async def lifespan(app):
     yield
-    for task in tasks.values():task.cancel()
-    await asyncio.gather(*tasks.values(),return_exceptions=True)
+    unique={id(t):t for t in [*tasks.values(),*run_tasks.values()]}
+    for entry in background_tasks.values():
+        for task in (entry.get('task'),entry.get('watcher')):
+            if task is not None:unique[id(task)]=task
+    for task in unique.values():task.cancel()
+    await asyncio.gather(*unique.values(),return_exceptions=True)
+    background_tasks.clear()
+    ready_backgrounds.clear()
 
 app=FastAPI(title='AlloyPilot · 铝合金设计智能体',version='0.1.0',lifespan=lifespan)
+@app.middleware('http')
+async def no_cache_static(request,call_next):
+    response=await call_next(request)
+    if request.url.path=='/' or request.url.path.startswith('/static'):
+        response.headers['Cache-Control']='no-cache'
+    return response
 app.include_router(workbench_router)
 app.mount('/static',StaticFiles(directory=ROOT/'app/static'),name='static')
 @app.get('/')
@@ -40,17 +76,50 @@ def skill_detail(skill_id:str):
 @app.post('/api/sessions',status_code=201)
 def session(body:NewSession):return {'id':store.session(body.title)}
 @app.get('/api/sessions')
-def sessions():return store.sessions()
+def sessions():
+    result=[]
+    for s in store.sessions():
+        running=s['id'] in tasks
+        suspended=(not running) and any(r['status']=='suspended' for r in store.runs(s['id']))
+        result.append({**s,'running':running,'suspended':suspended,'background':store.session_background(s['id'])})
+    return result
 def check(sid):
     if not store.exists(sid):raise HTTPException(404,'会话不存在')
 @app.get('/api/sessions/{sid}')
 def session_detail(sid:str):
     check(sid)
-    return {'memory':store.memory(sid),'messages':store.history(sid,100),'runs':store.runs(sid),'plans':store.pending_plans(sid)}
+    runs=store.runs(sid)
+    return {
+        'title':store.title(sid),
+        'memory':store.memory(sid),
+        'messages':store.history(sid,100),
+        'runs':runs,
+        'plans':store.pending_plans(sid),
+        'all_plans':store.plans(sid),
+        'timeline':store.timeline(sid),
+        'running':sid in tasks,
+        'running_run':next((r['id'] for r in runs if r['status']=='running'),None),
+        'suspended_run':next((r['id'] for r in runs if r['status']=='suspended'),None),
+        'background':store.session_background(sid),
+    }
+@app.patch('/api/sessions/{sid}')
+def rename_session(sid:str,body:SessionRename):
+    check(sid)
+    title=' '.join(body.title.split())
+    store.rename_session(sid,title)
+    return {'id':sid,'title':title}
+@app.delete('/api/sessions/{sid}')
+def delete_session(sid:str):
+    check(sid)
+    if sid in tasks:raise HTTPException(409,'当前会话有任务正在运行，请先停止后再删除')
+    _invalidate_session_backgrounds(sid)
+    store.delete_session(sid)
+    return {'ok':True}
 @app.delete('/api/sessions/{sid}/memory')
 def clear(sid:str):
     check(sid)
-    if sid in tasks:raise HTTPException(409,'请等待当前会话运行完成')
+    if sid in tasks:raise HTTPException(409,'当前会话有任务正在运行，请先停止后再清空记忆')
+    _invalidate_session_backgrounds(sid)
     store.clear_memory(sid)
     return {'ok':True}
 @app.get('/api/knowledge-graph')
@@ -64,40 +133,159 @@ def knowledge_graph(limit:int=Query(500,ge=1,le=1000)):
         raise HTTPException(503,'知识图谱未配置 Neo4j 连接：请在 .env 填写 NEO4J_PASSWORD（可参照 .env.example）') from None
     except Exception:
         raise HTTPException(503,'知识图谱暂时不可用，请确认 Neo4j 已启动') from None
-@app.post('/api/sessions',status_code=201)
-def session(body:NewSession):return {'id':store.session(body.title)}
-@app.get('/api/sessions')
-def sessions():return store.sessions()
-def check(sid):
-    if not store.exists(sid):raise HTTPException(404,'会话不存在')
-@app.get('/api/sessions/{sid}')
-def session_detail(sid:str):
-    check(sid)
-    return {'memory':store.memory(sid),'messages':store.history(sid,100),'runs':store.runs(sid),'plans':store.pending_plans(sid)}
-@app.delete('/api/sessions/{sid}/memory')
-def clear(sid:str):
-    check(sid)
-    if sid in tasks:raise HTTPException(409,'请等待当前会话运行完成')
-    store.clear_memory(sid)
-    return {'ok':True}
+
+def _background_error(exc,stage):
+    detail=str(exc).strip()
+    allowed=isinstance(exc,RuntimeError) and detail.startswith(('Google 模式需要','检索失败 ['))
+    if allowed:return detail[:1000]
+    if isinstance(exc,TimeoutError):
+        title=stage.get('title') or '步骤'
+        return f'第 {stage.get("round")} 轮「{title}」Skill 调用超时'
+    return f'运行失败（{type(exc).__name__}），请检查服务日志、模型配置或 Skill 输入输出'
+
+def _invalidate_background(rid):
+    ready_backgrounds.pop(rid,None)
+    entry=background_tasks.pop(rid,None)
+    if not entry:return
+    task=entry.get('task')
+    watcher=entry.get('watcher')
+    if watcher is not None and not watcher.done():watcher.cancel()
+    if task is not None and not task.done():task.cancel()
+
+def _invalidate_session_backgrounds(sid):
+    for rid,entry in list(background_tasks.items()):
+        if entry.get('sid')==sid:_invalidate_background(rid)
+    for rid,rsid in list(ready_backgrounds.items()):
+        if rsid==sid:ready_backgrounds.pop(rid,None)
+
+def _mark_background_ready(rid,checkpoint):
+    stage=checkpoint.get('suspended') or {}
+    if not stage:return
+    payload={'type':'stage','status':'suspended','reason':'timeout','background_status':'ready',
+             **{k:stage.get(k) for k in ('round','skill_id','title','index','total')},
+             'note':'后台已返回结果，当前有其他任务占用执行名额，空闲后会自动继续剩余步骤；也可在卡片中跳过此步骤或停止任务。'}
+    store.event(rid,payload)
+
+def _try_background_resume(rid,sid=None):
+    data=store.run(rid)
+    if not data or data['status']!='suspended':
+        ready_backgrounds.pop(rid,None)
+        return False
+    sid=data['session_id']
+    if sid in tasks or len(tasks)>=4:return False
+    from . import config
+    if config.active_mode() not in ('demo','google','openai'):
+        ready_backgrounds.pop(rid,None)
+        return False
+    checkpoint=store.checkpoint(rid)
+    bg=(checkpoint or {}).get('background') or {}
+    if not checkpoint or bg.get('status')!='ready':
+        ready_backgrounds.pop(rid,None)
+        return False
+    request={**(data['input'] or {})}
+    if not request.get('steps') or not request.get('rounds'):
+        ready_backgrounds.pop(rid,None)
+        return False
+    if not store.claim_resume(rid):
+        ready_backgrounds.pop(rid,None)
+        return False
+    request.pop('silent',None)
+    ready_backgrounds.pop(rid,None)
+    start_run(sid,request,rid=rid,resume=checkpoint)
+    return True
+
+def _schedule_ready_backgrounds():
+    for rid in list(ready_backgrounds):
+        if len(tasks)>=4:break
+        _try_background_resume(rid)
+
+async def _watch_background(rid,token,task,sid):
+    entry=background_tasks.get(rid)
+    started=entry['started'] if entry else time.monotonic()
+    try:
+        result=await task
+    except asyncio.CancelledError:
+        current=background_tasks.get(rid)
+        if current and current.get('token')==token:background_tasks.pop(rid,None)
+        if not task.done():task.cancel()
+        return
+    except Exception as exc:
+        current=background_tasks.get(rid)
+        if not current or current.get('token')!=token:return
+        background_tasks.pop(rid,None)
+        stage={}
+        try:
+            stage=(store.checkpoint(rid) or {}).get('suspended') or {}
+        except Exception:stage={}
+        message=_background_error(exc,stage)
+        logger.warning('后台 Skill 执行失败 run=%s: %s',rid,type(exc).__name__)
+        store.fail_background(rid,token,message)
+        return
+    current=background_tasks.get(rid)
+    if not current or current.get('token')!=token:return
+    background_tasks.pop(rid,None)
+    wait_ms=round((time.monotonic()-started)*1000)
+    checkpoint=store.background_complete(rid,token,result=result,wait_ms=wait_ms)
+    if checkpoint is None:return
+    if not _try_background_resume(rid,sid):
+        ready_backgrounds[rid]=sid
+        _mark_background_ready(rid,checkpoint)
+
+def register_background(rid,token,task,sid):
+    watcher=asyncio.create_task(_watch_background(rid,token,task,sid))
+    background_tasks[rid]={'token':token,'task':task,'watcher':watcher,'sid':sid,'started':time.monotonic()}
+    task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+
+def start_run(sid,request,rid=None,resume=None,skip_step=False,timeout_override=None):
+    rid=rid or store.create_run(sid,request)
+    cancel_requested.discard(rid)
+    async def execute():
+        try:
+            await run_workflow(store,registry,rid,request,cancel_flag=lambda:rid in cancel_requested,resume=resume,skip_step=skip_step,timeout_override=timeout_override,register_background=register_background)
+        finally:
+            data=store.run(rid)
+            if data and data['status']=='running':
+                stopped=rid in cancel_requested
+                store.finish(rid,error='已停止执行' if stopped else '运行中断',status='cancelled' if stopped else 'failed')
+            cancel_requested.discard(rid)
+            run_tasks.pop(rid,None)
+            current=asyncio.current_task()
+            if tasks.get(sid) is current:tasks.pop(sid,None)
+            _schedule_ready_backgrounds()
+    task=asyncio.create_task(execute())
+    tasks[sid]=task
+    run_tasks[rid]=task
+    return rid
+
 @app.post('/api/plans',status_code=201)
 @app.post('/api/runs',status_code=201)
-async def plan(body:RunInput):
+async def plan(body:RunInput,request:Request):
     check(body.session_id)
-    if body.session_id in tasks:raise HTTPException(409,'当前会话已有任务运行')
+    sid=body.session_id
+    if sid in tasks:raise HTTPException(409,'当前会话已有任务运行，请等待完成或先停止')
     catalog=sorted(registry.catalog(),key=lambda x:x.get('stage',0))
     from .planner import generate_plan
     try:
-        generated=await generate_plan(body.message,catalog,store.history(body.session_id,16),store.memory(body.session_id))
+        generated=await asyncio.wait_for(generate_plan(body.message,catalog,store.history(sid,16),store.memory(sid)),PLAN_TIMEOUT)
+    except asyncio.TimeoutError:
+        raise HTTPException(504,'模型规划超时，请稍后重试') from None
     except RuntimeError as exc:
         if str(exc).startswith('请先在模型设置'):raise HTTPException(503,str(exc)) from None
         raise HTTPException(502,'模型规划失败，请检查模型配置后重试') from None
     except Exception:
         raise HTTPException(502,'模型规划失败或返回的方案无效，请重试或检查模型配置') from None
+    try:
+        disconnected=await request.is_disconnected()
+    except Exception:
+        disconnected=False
+    if disconnected:
+        return {'cancelled':True}
+    auto_title(sid,body.message)
     payload={'request':body.model_dump(),'catalog':catalog,**generated}
-    pid=store.save_plan(body.session_id,payload) if generated['kind']=='workflow' else None
-    store.message(body.session_id,'user',body.message)
-    store.message(body.session_id,'assistant',generated['reply'])
+    # 用户消息先于方案/回复落库，时间线按 created 排序时才不会把方案卡放到提问之前。
+    if not body.silent:store.message(sid,'user',body.message)
+    pid=store.save_plan(sid,payload) if generated['kind']=='workflow' else None
+    store.message(sid,'assistant',generated['reply'],ref=f'plan:{pid}' if pid else None)
     return {'id':pid,**payload}
 
 @app.get('/api/plans/{pid}')
@@ -106,28 +294,90 @@ def plan_detail(pid:str):
     if data is None:raise HTTPException(404,'方案不存在')
     return data
 
+@app.post('/api/plans/{pid}/dismiss')
+def dismiss_plan(pid:str):
+    data=store.plan(pid)
+    if data is None:raise HTTPException(404,'方案不存在')
+    if data['status']=='pending':store.dismiss_plan(pid)
+    return {'ok':True,'status':store.plan(pid)['status']}
+
 @app.post('/api/plans/{pid}/confirm',status_code=202)
 async def confirm(pid:str,body:PlanConfirmation):
     data=store.plan(pid)
     if data is None:raise HTTPException(404,'方案不存在')
     sid=data['session_id']
-    if sid in tasks:raise HTTPException(409,'当前会话已有任务运行')
-    if len(tasks)>=4:raise HTTPException(429,'最多同时运行四个会话')
-    if __import__('app.config',fromlist=['active_mode']).active_mode() not in ('demo','google','openai'):raise HTTPException(503,'AGENT_MODE 仅支持 demo/google')
+    if sid in tasks:raise HTTPException(409,'当前会话已有任务运行，请等待完成或先停止')
+    if len(tasks)>=4:raise HTTPException(429,'最多同时运行四个会话，请稍后再试')
+    from . import config
+    if config.active_mode() not in ('demo','google','openai'):
+        raise HTTPException(503,'AGENT_MODE 仅支持 demo / google / openai，请检查 .env 中的 AGENT_MODE')
+    if data['status']!='pending':raise HTTPException(409,'该方案已经确认或已忽略，不能重复执行')
     candidate=next((c for c in data['payload']['candidates'] if c['id']==body.candidate_id),None)
     if candidate is None:raise HTTPException(422,'候选方案不存在')
-    if not store.claim_plan(pid):raise HTTPException(409,'该方案已经确认，不能重复执行')
-    payload={**data['payload']['request'],'steps':candidate['steps'],'rounds':candidate['rounds'],'plan_id':pid}
-    rid=store.create_run(sid,payload)
-    task=asyncio.create_task(run_workflow(store,registry,rid,payload))
-    tasks[sid]=task
-    task.add_done_callback(lambda _:tasks.pop(sid,None))
+    if not store.claim_plan(pid,candidate):raise HTTPException(409,'该方案已经确认，不能重复执行')
+    request={**data['payload']['request'],'steps':candidate['steps'],'rounds':candidate['rounds'],'plan_id':pid}
+    request.pop('silent',None)
+    rid=start_run(sid,request)
     return {'id':rid}
 @app.get('/api/runs/{rid}')
 def run_detail(rid:str):
     data=store.run(rid)
     if data is None:raise HTTPException(404,'运行不存在')
     return data
+@app.post('/api/runs/{rid}/resume',status_code=202)
+async def resume_run(rid:str,body:RunResume|None=None):
+    body=body or RunResume()
+    data=store.run(rid)
+    if data is None:raise HTTPException(404,'运行不存在')
+    sid=data['session_id']
+    check(sid)
+    if data['status']!='suspended':raise HTTPException(409,'只有已挂起的任务可以恢复执行')
+    if sid in tasks:raise HTTPException(409,'当前会话已有任务运行，请等待完成或先停止')
+    if len(tasks)>=4:raise HTTPException(429,'最多同时运行四个会话，请稍后再试')
+    from . import config
+    if config.active_mode() not in ('demo','google','openai'):
+        raise HTTPException(503,'AGENT_MODE 仅支持 demo / google / openai，请检查 .env 中的 AGENT_MODE')
+    checkpoint=store.checkpoint(rid)
+    request={**(data['input'] or {})}
+    if not checkpoint or not request.get('steps') or not request.get('rounds'):
+        raise HTTPException(409,'该任务缺少恢复点，无法恢复；请重新规划')
+    # 手动恢复不消费后台结果：跳过步骤直接跳过，重试则重新执行该步骤。
+    checkpoint.pop('background',None)
+    if not store.claim_resume(rid):raise HTTPException(409,'该任务已被恢复或状态已变化，请刷新后重试')
+    _invalidate_background(rid)
+    request.pop('silent',None)
+    start_run(sid,request,rid=rid,resume=checkpoint,skip_step=body.action=='skip',timeout_override=body.timeout_seconds)
+    return {'id':rid}
+@app.post('/api/runs/{rid}/cancel')
+async def cancel_run(rid:str):
+    data=store.run(rid)
+    if data is None:raise HTTPException(404,'运行不存在')
+    if data['status']=='suspended':
+        if store.cancel_suspended(rid) is None:raise HTTPException(409,'任务状态已变化，请刷新后重试')
+        _invalidate_background(rid)
+        return {'ok':True,'status':'cancelled'}
+    if data['status']!='running':return {'ok':True,'status':data['status']}
+    task=run_tasks.get(rid)
+    if task is None or task.done():return {'ok':True,'status':data['status']}
+    cancel_requested.add(rid)
+    _invalidate_background(rid)
+    task.cancel()
+    return {'ok':True,'status':'cancelling'}
+@app.post('/api/runs/{rid}/retry',status_code=202)
+async def retry_run(rid:str):
+    data=store.run(rid)
+    if data is None:raise HTTPException(404,'运行不存在')
+    sid=data['session_id']
+    check(sid)
+    if data['status']=='running':raise HTTPException(409,'该任务仍在运行，请先停止')
+    if data['status']=='suspended':raise HTTPException(409,'该任务已挂起，请使用恢复执行或跳过步骤')
+    if sid in tasks:raise HTTPException(409,'当前会话已有任务运行，请等待完成或先停止')
+    if len(tasks)>=4:raise HTTPException(429,'最多同时运行四个会话，请稍后再试')
+    request={**(data['input'] or {})}
+    if not request.get('steps') or not request.get('rounds'):raise HTTPException(409,'该运行缺少方案参数，无法重试')
+    request['retry_of']=rid
+    request.pop('silent',None)
+    return {'id':start_run(sid,request)}
 
 
 @app.get('/api/model-settings')

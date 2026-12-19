@@ -9,6 +9,9 @@ MODE = os.getenv('AGENT_MODE', 'demo')
 MODEL = os.getenv('MODEL', 'gemini-2.5-flash')
 DB = Path(os.getenv('DATABASE_PATH', str(ROOT / 'data/app.db')))
 TIMEOUT = float(os.getenv('MODEL_TIMEOUT_SECONDS', '90'))
+# Skill 超时与模型超时解耦：单个 Skill 超时只挂起当前运行，不中断会话。
+SKILL_TIMEOUT = float(os.getenv('SKILL_TIMEOUT_SECONDS', '90'))
+SKILL_SUSPEND_GRACE = float(os.getenv('SKILL_SUSPEND_GRACE_SECONDS', '2'))
 
 from dataclasses import dataclass
 from dotenv import dotenv_values, set_key
