@@ -13,6 +13,19 @@ import sys
 
 SKILL_DIR = Path(__file__).resolve().parent
 SKILL_ID = 'alloy-literature-search'
+LFS_POINTER_PREFIX = b'version https://git-lfs.github.com/spec/v1'
+REQUIRED_RUNTIME_FILES = (
+    'semantic_db/skill_api.py',
+    'data/alloy_literature.sqlite',
+    'models/paraphrase-multilingual-MiniLM-L12-v2/config.json',
+    'models/paraphrase-multilingual-MiniLM-L12-v2/tokenizer.json',
+    'models/paraphrase-multilingual-MiniLM-L12-v2/onnx/model_quantized.onnx',
+)
+RERANKER_FILES = (
+    'models/mmarco-mMiniLMv2-L12-H384-v1/config.json',
+    'models/mmarco-mMiniLMv2-L12-H384-v1/tokenizer.json',
+    'models/mmarco-mMiniLMv2-L12-H384-v1/onnx/model_quint8_avx2.onnx',
+)
 
 INPUT_SCHEMA = {
     'type':'object', 'required':['query'], 'additionalProperties':False,
@@ -52,6 +65,46 @@ def validate_payload(payload: dict) -> dict:
 def _settings() -> dict:
     path=SKILL_DIR/'connection.local.json'
     return json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
+
+
+def is_lfs_pointer(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size > 1024:
+            return False
+        with path.open('rb') as handle:
+            return handle.read(len(LFS_POINTER_PREFIX)) == LFS_POINTER_PREFIX
+    except OSError:
+        return False
+
+
+def runtime_issues(root: Path, mode: str = 'rerank') -> list[str]:
+    required = list(REQUIRED_RUNTIME_FILES)
+    if mode == 'rerank':
+        required.extend(RERANKER_FILES)
+    missing, pointers = [], []
+    for relative in required:
+        path = root / relative
+        if not path.is_file():
+            missing.append(relative)
+        elif is_lfs_pointer(path):
+            pointers.append(relative)
+    issues = []
+    if missing:
+        issues.append('缺少文件：' + '、'.join(missing))
+    if pointers:
+        issues.append('仍为 Git LFS 指针：' + '、'.join(pointers))
+    return issues
+
+
+def validate_runtime(root: Path, mode: str = 'rerank') -> None:
+    issues = runtime_issues(root, mode)
+    if not issues:
+        return
+    raise FileNotFoundError(
+        '语义检索运行资源未就绪（' + '；'.join(issues) + '）。'
+        '请在仓库根目录运行 git lfs install 和 git lfs pull 下载实体文件，'
+        '或通过 ALLOY_LITERATURE_ROOT 指向完整的运行目录。'
+    )
 
 
 def resolve_library() -> Path:
@@ -125,6 +178,7 @@ def search_alloy_literature(query: str, top_k: int = 5, language: str | None = N
     try:
         payload=validate_payload(dict(query=query,top_k=top_k,language=language,paper_id=paper_id,mode=mode))
         root=resolve_library()
+        validate_runtime(root,payload['mode'])
         executable=_python(root)
         if executable==Path(sys.executable).resolve():
             return run_local(payload,root)

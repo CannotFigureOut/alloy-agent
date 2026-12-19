@@ -152,6 +152,23 @@ class PortableSkillTests(unittest.TestCase):
                 with self.assertRaisesRegex(FileNotFoundError,'runtime'):
                     self.module.resolve_library()
 
+    def test_lfs_pointer_runtime_returns_actionable_error(self):
+        from tempfile import TemporaryDirectory
+        pointer=('version https://git-lfs.github.com/spec/v1\n'
+                 'oid sha256:0123456789abcdef\n'
+                 'size 210333696\n')
+        with TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            (root/'data').mkdir()
+            (root/'data/alloy_literature.sqlite').write_text(pointer,encoding='utf-8')
+            issues=self.module.runtime_issues(root)
+            self.assertTrue(any('Git LFS' in issue for issue in issues))
+            with patch.object(self.module,'resolve_library',return_value=root):
+                result=self.module.search_alloy_literature('query')
+            self.assertEqual(result['status'],'error')
+            self.assertIn('git lfs pull',result['error']['message'])
+            self.assertIn('alloy_literature.sqlite',result['error']['message'])
+
 
 if __name__=='__main__':
     unittest.main()

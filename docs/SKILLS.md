@@ -22,6 +22,7 @@ skills/performance/
 | entrypoint | python 模式 `包.模块:异步函数` |
 | instructions | 本插件目录内的 SKILL.md 相对路径 |
 | input_schema / output_schema | JSON Schema 2020-12 |
+| timeout_seconds | 可选，单次执行等待上限（秒）；缺省用 `SKILL_TIMEOUT_SECONDS` |
 | mcp | mcp 模式的服务与工具配置 |
 
 六个完整示例在 skills/*/manifest.json。新增 ID 可被目录发现；要让新 ID 加入调度，还需修改 app/workflow.py 的 STAGES。当前固定六阶段，不会自动将任意新插件插入流程。插件更新后重启应用。
@@ -59,6 +60,16 @@ async def handle(payload: dict) -> dict:
 ```
 
 状态为 ok 也必须提供真实来源；基础框架只校验结构，不能自动验证来源真伪。领域开发者还应校验元素总质量分数、输入适用域、候选数量、来源和单位。运行耗时较长的同步计算应使用 asyncio.to_thread 或独立任务服务，避免阻塞事件循环。
+
+### 执行超时契约
+
+- Python handler 必须是 `async def`，控制器以独立任务执行并施加超时等待；阻塞 I/O、子进程或同步计算必须通过 `asyncio.to_thread` 或子进程包装，使取消能及时生效。
+- 等待上限优先级：恢复请求的 `timeout_seconds` > manifest 的 `timeout_seconds` > 环境变量 `SKILL_TIMEOUT_SECONDS`（默认 90 秒）。
+- 超时不会把整次运行判为 failed，也不会丢弃超时任务：控制器保存已完成阶段输出与恢复点，运行进入 `suspended` 并释放会话锁，超时的 Skill 任务继续在后台运行（`result.suspended.background.status=running`），前端可继续提问，也可手动恢复执行、跳过当前步骤或停止任务。
+- 后台任务返回结果后，控制器把结果写回检查点（`background.status=ready`）；若会话空闲且并发名额允许，自动从该阶段继续执行剩余步骤，否则排队等待当前任务结束后自动继续。后台任务抛错时运行标记为 failed 并给出错误信息。
+- 恢复重试同一阶段时不会重跑此前已完成的阶段；用户选择跳过时该阶段不调用处理器，直接写入 `status=skipped` 的结果并继续后续步骤（`ok`/`not_implemented` 之外的第三种状态，调度器不会把它当真实输出用于结论）。手动重试/跳过会先取消后台任务，不消费其迟到结果。
+- 服务重启后无法保留的后台任务会被标记为 `interrupted`，运行保持 `suspended`，可手动恢复执行、跳过或停止。
+- 用户停止任务、手动重试/跳过或删除会话时，控制器取消后台任务；底层调用若无法硬中断，等待 `SKILL_SUSPEND_GRACE_SECONDS`（默认 2 秒）宽限期后分离任务并丢弃结果，避免阻塞对话与其他会话。
 
 ## 检索型插件：用查询规格代替手写 SQL
 
