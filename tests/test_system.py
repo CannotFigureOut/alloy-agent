@@ -41,7 +41,8 @@ def test_demo_two_rounds_and_memory_isolation(store):
 
 def test_schema_and_planned_contract():
     reg=Registry()
-    assert len(reg.catalog())==9
+    assert len(reg.catalog())==10
+    assert reg.items['web-search']['status']=='ready'
     assert reg.items['alloy-literature-search']['status']=='ready'
     assert reg.items['performance']['status']=='ready'
     assert reg.items['materials-knowledge-graph']['status']=='ready'
@@ -462,7 +463,8 @@ def test_api_roundtrip_and_invalid_input(tmp_path,monkeypatch):
     with TestClient(main.app) as client:
         assert client.get('/').status_code==200
         catalog=client.get('/api/skills').json()
-        assert len(catalog)==9
+        assert len(catalog)==10
+        assert next(skill for skill in catalog if skill['id']=='web-search')['status']=='ready'
         assert next(skill for skill in catalog if skill['id']=='alloy-literature-search')['status']=='ready'
         assert next(skill for skill in catalog if skill['id']=='materials-knowledge-graph')['status']=='ready'
         sid=client.post('/api/sessions',json={'title':'API test'}).json()['id']
@@ -505,3 +507,79 @@ def test_materials_knowledge_graph_adapter_reports_setup(monkeypatch):
     )
     assert result['status'] == 'error'
     assert result['error']['code'] == 'Neo4jNotConfigured'
+
+
+def test_confirmed_workflow_continues_with_a_new_confirmable_plan(tmp_path, monkeypatch):
+    import time
+    from fastapi.testclient import TestClient
+    from app import config, main
+    from app.model import CompatibleBackend
+
+    db = Store(tmp_path / 'cycle.db')
+    monkeypatch.setattr(main, 'store', db)
+    monkeypatch.setattr(config, 'model_settings', config.ModelSettings('https://example.com/v1', 'test', 'test'))
+    executed = []
+
+    async def skill(skill_id, payload):
+        if skill_id == 'web-search':
+            assert payload['query'] == '6xxx 挤压铝合金 拉伸性能'
+        executed.append((skill_id, payload['previous']))
+        return {'status': 'ok', 'data': {'finding': '测试证据'}, 'evidence': [], 'warnings': []}
+
+    async def stage(self, request, context, registry, skill_id, emit):
+        return '本阶段获得测试证据'
+
+    async def complete(self, messages, max_tokens):
+        context = json.loads(messages[1]['content'])
+        if 'editable' in context:
+            assert context['skill']['instructions']
+            return '{}'
+        execution = context['execution']
+        if execution and execution['steps'] == ['performance']:
+            return json.dumps({'kind': 'chat', 'summary': '已完成后续验证', 'reply': '任务结束。'})
+        step = 'performance' if execution else 'web-search'
+        return json.dumps({
+            'kind': 'workflow', 'reply': '请选择方案。',
+            'summary': '已收集第一轮证据' if execution else None,
+            'candidates': [{'name': '测试方案', 'reason': '测试', 'steps': [step], 'rounds': 1,
+                            **({'search_query': '6xxx 挤压铝合金 拉伸性能'} if step == 'web-search' else {})}],
+        })
+
+    monkeypatch.setattr(main.registry, 'execute', skill)
+    monkeypatch.setattr(CompatibleBackend, 'stage', stage)
+    monkeypatch.setattr(CompatibleBackend, 'complete', complete)
+
+    def confirm_and_wait(client, plan):
+        response = client.post(f"/api/plans/{plan['id']}/confirm",
+                               json={'candidate_id': plan['candidates'][0]['id']})
+        assert response.status_code == 202
+        rid = response.json()['id']
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            run = client.get(f'/api/runs/{rid}').json()
+            if run['status'] != 'running':
+                assert run['status'] == 'completed', run
+                return run
+            time.sleep(0.01)
+        pytest.fail('Workflow did not finish')
+
+    with TestClient(main.app) as client:
+        sid = client.post('/api/sessions', json={'title': '循环测试'}).json()['id']
+        plan = client.post('/api/plans', json=request(sid)).json()
+        assert executed == []
+        first = confirm_and_wait(client, plan)
+        next_plan = first['result']['next_plan']
+        assert first['result']['conclusion'] == '已收集第一轮证据'
+        assert next_plan['source_run_id'] == first['id']
+        timeline = client.get(f'/api/sessions/{sid}').json()['timeline']
+        assert [item['id'] for item in timeline if item['type'] in ('plan', 'run')] == [
+            plan['id'], first['id'], next_plan['id'],
+        ]
+        assert all(item['kind'] == item['type'] for item in timeline)
+        assert [item['kind'] for item in timeline if item['type'] in ('plan', 'run')] == ['plan', 'run', 'plan']
+        assert [skill_id for skill_id, _ in executed] == ['web-search']
+        second = confirm_and_wait(client, next_plan)
+        assert executed[1][0] == 'performance'
+        assert executed[1][1][0]['result']['data']['finding'] == '测试证据'
+        assert second['result']['conclusion'] == '已完成后续验证'
+        assert 'next_plan' not in second['result']

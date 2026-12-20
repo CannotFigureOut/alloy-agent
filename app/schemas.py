@@ -13,6 +13,24 @@ class RunInput(BaseModel):
     goals: Goals | None = None
     rounds: int = Field(2, ge=2, le=3)
     silent: bool = Field(False, description='重新规划时不重复写入用户消息')
+    regenerate_of: str | None = Field(None, max_length=100, description='重新生成时整轮替换的 turn_id')
+    replaces_plan: str | None = Field(None, max_length=100, description='重新规划时替换的旧方案 id')
+
+def normalize_run_request(request):
+    """Translate saved plan arguments into per-skill inputs, including older runs."""
+    request=dict(request)
+    inputs=dict(request.get('skill_inputs') or {})
+    if query:=request.pop('search_query',None):
+        inputs.setdefault('web-search',{'query':query})
+    if design:=request.pop('inverse_design',None):
+        goals={**design['goals'], **(request.get('goals') or {})}
+        payload={'mode':'inverse','goals':goals}
+        if design.get('profile'):
+            payload['inverse']={'profile':design['profile']}
+        inputs.setdefault('performance',payload)
+        request['goals']=goals
+    request['skill_inputs']=inputs
+    return request
 
 class NewSession(BaseModel):
     title: str = Field('铝合金设计会话', min_length=1, max_length=100)

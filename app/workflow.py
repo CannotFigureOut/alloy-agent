@@ -4,6 +4,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from .config import SKILL_TIMEOUT, SKILL_SUSPEND_GRACE
+from .schemas import normalize_run_request
 
 STAGES=[('requirements','需求建模'),('composition','成分设计'),('microstructure','组织与相设计'),('performance','性能评估'),('process','制备与工艺'),('decision','多目标决策')]
 
@@ -59,12 +60,18 @@ async def run_workflow(store,registry,rid,request,mode=None,cancel_flag=None,res
     started=time.monotonic()
     try:
         from .model import GoogleBackend
-        from .model import CompatibleBackend
+        from .model import CompatibleBackend, prepare_skill_input
         # 自然语言为任务来源，未指定指标不注入默认值。
-        request={**request,'scenario':request.get('scenario') or '', 'goals':request.get('goals') or {}}
+        request=normalize_run_request(request)
+        request.update(scenario=request.get('scenario') or '',goals=request.get('goals') or {})
         steps=request.get('steps',[s[0] for s in STAGES])
         rounds=request['rounds']
         total=len(steps)*rounds
+        inherited=[]
+        if request.get('source_run_id'):
+            source=store.run(request['source_run_id'])
+            if source and source['session_id']==sid and source['status']=='completed':
+                inherited=[o for o in source['result']['outputs'] if o['result']['status']=='ok'][-6:]
         if resume:
             # 恢复使用挂起时的快照，避免挂起期间的新提问污染该运行；不重复写入用户消息与记忆。
             mode=resume.get('mode') or mode or config.active_mode()
@@ -104,9 +111,12 @@ async def run_workflow(store,registry,rid,request,mode=None,cancel_flag=None,res
                 stage_started=time.monotonic()
                 detail=registry.detail(skill_id)
                 emit('disclosure',level='L2',skill_id=skill_id,round=round_no)
-                payload={'scenario':request['scenario'],'goals':request['goals'],'message':request['message'],'round':round_no,'previous':outputs[-6:]}
-                emit('disclosure',level='L3',skill_id=skill_id,round=round_no)
+                payload={'scenario':request['scenario'],'goals':request['goals'],'message':request['message'],'round':round_no,'previous':(inherited+outputs)[-6:]}
+                payload.update(request['skill_inputs'].get(skill_id,{}))
                 timeout=resolve_timeout(registry,skill_id,timeout_override)
+                saved_payload=resume.get('execution_payload') if is_resume_target and resume else None
+                if saved_payload is not None:
+                    payload=saved_payload
                 skipped=False
                 bg_duration_ms=None
                 if is_resume_target and pending_skip:
@@ -129,6 +139,17 @@ async def run_workflow(store,registry,rid,request,mode=None,cancel_flag=None,res
                     emit('stage',status='running',**active_stage,background_status='ready',
                          note=f'已接收后台返回结果（等待 {bg_duration_ms/1000:.1f} 秒），继续剩余步骤。')
                 else:
+                    if backend and saved_payload is None and registry.items[skill_id]['status']=='ready':
+                        phase='Skill 参数准备'
+                        confirmed=registry.items[skill_id].get('confirmed_inputs',())
+                        editable=[
+                            key for key in detail['input_schema'].get('properties',{})
+                            if key not in confirmed
+                            and (key not in payload or (key in ('scenario','goals') and not payload[key]))
+                        ]
+                        payload=await prepare_skill_input(backend,payload,detail,history,previous,editable)
+                    phase='Skill 调用'
+                    emit('disclosure',level='L3',skill_id=skill_id,round=round_no)
                     try:
                         result=await execute_skill(registry,skill_id,payload,timeout)
                     except SkillTimeout as exc:
@@ -164,6 +185,7 @@ async def run_workflow(store,registry,rid,request,mode=None,cancel_flag=None,res
                                  'duration_ms':elapsed_total}
                         checkpoint={'version':1,'mode':mode,'round':round_no,'step_pos':pos,'outputs':outputs,
                                     'previous':previous,'history':history,'duration_ms':elapsed_total,
+                                    'execution_payload':payload,
                                     'suspended':suspended_info,
                                     'background':{'token':token,'status':bg_status,'started_at':started_at},
                                     'created_at':datetime.now(timezone.utc).isoformat()}
@@ -176,25 +198,30 @@ async def run_workflow(store,registry,rid,request,mode=None,cancel_flag=None,res
                             exc.task.cancel()
                             _consume_task(exc.task)
                         return
+                if result['status']=='error':
+                    error=result.get('error') or {}
+                    raise RuntimeError(f"Skill 执行失败 [{error.get('code','Unknown')}]: {error.get('message','技能未返回详细错误。')}")
                 if skipped:
                     note=f'第 {round_no} 轮 · {title}：执行超时（等待上限 {timeout:g} 秒），已按用户选择跳过该步骤；后续结论不包含其输出。'
                 else:
-                    context={'memory':previous,'history':history,'current_round':round_no,'recent_outputs':outputs[-6:],'skill_result':result,'execution_payload':payload}
+                    context={'memory':previous,'history':history,'current_round':round_no,'recent_outputs':(inherited+outputs)[-6:],'skill_result':result,'execution_payload':payload,'skill_detail':detail}
                     phase='阶段总结'
-                    if backend:
-                        note=await backend.stage(request,context,registry,skill_id,emit)
-                    elif skill_id=='performance' and result['status']=='needs_input':
-                        note=result['warnings'][0]
-                    elif skill_id=='performance' and result['status']=='ok':
-                        pred=result['data']['pred']
-                        note=(f"抗拉强度 {pred['UTS']:.2f} MPa，屈服强度 {pred['YS']:.2f} MPa，"
-                              f"伸长率 {pred['EL']:.2f}%。模型预测，未经实验验证。"
-                              + ' '.join(result['warnings']))
+                    status=result['status']
+                    skill_summary=result['data'].get('summary')
+                    warnings=result['warnings']
+                    if isinstance(skill_summary,str) and skill_summary.strip():
+                        note=skill_summary
+                    elif status=='needs_input':
+                        note=warnings[0] if warnings else '请补充技能所需的输入。'
                     else:
-                        note=f'第 {round_no} 轮 · {title}：已加载接口与指令；领域功能待接入。'
-                        if skill_id=='requirements' and request['goals']:
-                            g=request['goals'];note+=f"目标：抗拉 >{g['tensile']} MPa、屈服 >{g['yield_strength']} MPa、伸长率 >{g['elongation']}%。"
-                        if round_no>1:note+=' 本轮携带上一轮结果；尚无预测数据，不能认定性能改进。'
+                        note=(warnings[0] if warnings and status=='not_implemented'
+                              else f"返回 {len(result['evidence'])} 条证据。")
+                        if backend:
+                            try:
+                                note=await backend.stage(request,context,registry,skill_id,emit)
+                            except Exception as exc:
+                                logging.getLogger(__name__).warning('Stage report for %s/%s failed: %s',
+                                                                     rid,skill_id,type(exc).__name__)
                 duration_ms=bg_duration_ms if bg_duration_ms is not None else round((time.monotonic()-stage_started)*1000)
                 output={'round':round_no,'skill_id':skill_id,'title':title,'index':step_index,'total':total,
                         'duration_ms':duration_ms,'result':result,'note':note}
@@ -202,25 +229,72 @@ async def run_workflow(store,registry,rid,request,mode=None,cancel_flag=None,res
                 emit('stage',status='completed',**output)
                 active_stage=None
                 await asyncio.sleep(0)
-        pending=any(o['result']['status']=='not_implemented' for o in outputs)
+        latest={o['skill_id']:o for o in outputs}
+        labels={'not_implemented':'尚未实现','skipped':'已跳过','needs_input':'待补充输入'}
+        findings=[]
+        next_steps=[]
+        for output in latest.values():
+            result=output['result']
+            status=result['status']
+            title=output['title']
+            if status=='ok':
+                findings.append(f"「{title}」{' '.join(output['note'].split())[:240].rstrip('。')}。")
+            else:
+                findings.append(f"「{title}」{labels.get(status,'未产出结果')}。")
+            if status=='needs_input':
+                next_steps.extend(result['warnings'][:1])
+            elif status=='ok':
+                next_steps.extend(result['data'].get('next_steps',[]))
         skipped_any=any(o['result']['status']=='skipped' for o in outputs)
-        conclusion='工作流执行结束；部分领域 Skill 尚未实现，不能判定材料达标。' if pending else '已完成所选工作流，请结合各阶段证据审查结果。'
-        if skipped_any:conclusion='已完成所选工作流；部分步骤因执行超时被跳过，结论不包含其输出，不能判定材料达标。'
-        next_steps=['实现至少三个候选成分及元素约束校验','接入有来源的组织、性能与工艺模型','用两轮真实候选和评估结果进行透明排序']
-        if skipped_any:next_steps.insert(0,'被跳过的步骤未参与结论；如需完整结果请重新规划或补跑该步骤')
-        summary={'mode':mode,'requirements':{'message':request['message'],'scenario':request['scenario'],'goals':request['goals']},'outputs':outputs,'conclusion':conclusion,'next_steps':next_steps,'duration_ms':prior_ms+round((time.monotonic()-started)*1000)}
-        predictions=[o for o in outputs if o['skill_id']=='performance' and o['result'].get('status')!='skipped']
-        if predictions:
-            last=predictions[-1]
-            if last['result']['status']=='needs_input':
-                if not skipped_any:summary.update(conclusion=last['result']['warnings'][0],next_steps=['补充确定的成分与工艺后重新预测'])
-            elif last['result']['status']=='ok':
-                summary['next_steps']=['核对模型适用范围、成分单位与热处理条件','以同工艺、同标距拉伸试验复核三项预测']
-                if len(predictions)==len(outputs) and not skipped_any:
-                    summary['conclusion']=last['note']
+        if skipped_any:
+            findings.append('有步骤因超时被跳过。')
+            next_steps.insert(0,'如需补齐结果，可重新安排被跳过的步骤。')
+        conclusion=' '.join(findings) or '本轮没有可汇总的步骤结果。'
+        if len(latest)==1 and not skipped_any:
+            final_output=next(iter(latest.values()))
+            if final_output['result']['status'] in ('ok','needs_input'):
+                conclusion=final_output['note']
+                next_steps=[step for step in next_steps if step!=conclusion]
+        summary={'mode':mode,'requirements':{'message':request['message'],'scenario':request['scenario'],'goals':request['goals']},'outputs':outputs,'conclusion':conclusion,'next_steps':list(dict.fromkeys(next_steps)),'duration_ms':prior_ms+round((time.monotonic()-started)*1000)}
+        next_plan=None
+        if request.get('plan_id') and backend:
+            from .planner import generate_plan
+
+            emit('phase',name='summary_and_next_plan')
+            catalog=[skill for skill in registry.catalog() if skill['status']=='ready']
+            execution={
+                'conclusion':summary['conclusion'],
+                'scenario':request['scenario'], 'goals':request['goals'],
+                'steps':steps, 'rounds':rounds,
+                'results':[
+                    {'skill_id':o['skill_id'],'round':o['round'],'status':o['result']['status'],
+                     'note':o['note'][:1200]} for o in outputs
+                ],
+            }
+            try:
+                follow_up=await asyncio.wait_for(
+                    generate_plan(request['message'],catalog,history,previous,execution=execution),
+                    timeout=min(config.TIMEOUT,45),
+                )
+                if conclusion_text:=(follow_up.pop('summary',None) or '').strip():
+                    summary['conclusion']=conclusion_text
+                if follow_up['kind']=='workflow':
+                    summary['next_steps']=[]
+                    next_plan={
+                        'id':uuid.uuid4().hex,**follow_up,'catalog':catalog,'source_run_id':rid,
+                        'request':{'session_id':sid,'message':request['message'],
+                                   'scenario':request['scenario'],'goals':request['goals'],
+                                   'source_run_id':rid},
+                    }
+                    summary['next_plan']=next_plan
+                else:
+                    summary['follow_up']=follow_up['reply']
+            except Exception as exc:
+                logging.getLogger(__name__).warning('Next plan for %s failed: %s',rid,type(exc).__name__)
+            summary['duration_ms']=prior_ms+round((time.monotonic()-started)*1000)
         store.remember(sid,'last_summary',{'run_id':rid,'mode':mode,'scenario':request['scenario'],'rounds':rounds,'conclusion':summary['conclusion']})
         store.message(sid,'assistant',summary['conclusion'],ref=f'run:{rid}')
-        store.finish(rid,summary)
+        store.finish(rid,summary,next_plan=next_plan)
         emit('done',status='completed')
     except asyncio.CancelledError:
         cancelled=bool(cancel_flag and cancel_flag())
@@ -232,13 +306,15 @@ async def run_workflow(store,registry,rid,request,mode=None,cancel_flag=None,res
         # 对客户端不回显包含密钥或请求头的第三方异常。
         detail=str(exc).strip()
         logging.getLogger(__name__).exception('Run %s failed: %s: %s',rid,type(exc).__name__,detail)
-        allowed=isinstance(exc,RuntimeError) and detail.startswith(('Google 模式需要','检索失败 ['))
+        allowed=isinstance(exc,RuntimeError) and detail.startswith(('Google 模式需要','检索失败 [','Skill 执行失败 ['))
         message=detail[:1000] if allowed else f'运行失败（{type(exc).__name__}），请检查服务日志、模型配置或 Skill 输入输出'
         if active_stage:
             if isinstance(exc,TimeoutError):
                 message=f'第 {round_no} 轮「{title}」{phase}超时'
                 if phase=='Skill 调用':
                     message+=f'（等待上限 {SKILL_TIMEOUT:g} 秒）'
+            elif phase=='Skill 参数准备' and not allowed:
+                message=f'第 {round_no} 轮「{title}」未能准备有效的 Skill 参数，请检查模型配置或重试。'
             emit('stage',status='failed',**active_stage)
         store.finish(rid,error=message)
         emit('error',message=message)

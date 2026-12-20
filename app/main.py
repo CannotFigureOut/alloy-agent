@@ -7,7 +7,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from .config import ROOT, DB, MODE, MODEL
-from .schemas import RunInput, NewSession, PlanConfirmation, ModelConfiguration, RunResume
+from .schemas import RunInput, NewSession, PlanConfirmation, ModelConfiguration, RunResume, normalize_run_request
 from .storage import Store
 from .registry import Registry
 from .workflow import run_workflow
@@ -29,13 +29,15 @@ class SessionRename(BaseModel):
 
 def derive_title(message):
     text=' '.join((message or '').split()).lstrip('#>-* ')
+    text=text.split('\n')[0].strip('，,。.;；:：')
     if not text:return '材料设计对话'
-    return text[:22]+('…' if len(text)>22 else '')
+    return text[:26]+('…' if len(text)>26 else '')
 
 def auto_title(sid,message):
+    if store.title_locked(sid):return
     current=store.title(sid)
     if current is None or not current.strip() or current in GENERIC_TITLES:
-        store.rename_session(sid,derive_title(message))
+        store.rename_session(sid,derive_title(message),lock=False)
 
 @asynccontextmanager
 async def lifespan(app):
@@ -92,11 +94,8 @@ def session_detail(sid:str):
     return {
         'title':store.title(sid),
         'memory':store.memory(sid),
-        'messages':store.history(sid,100),
-        'runs':runs,
-        'plans':store.pending_plans(sid),
-        'all_plans':store.plans(sid),
         'timeline':store.timeline(sid),
+        'runs':runs,
         'running':sid in tasks,
         'running_run':next((r['id'] for r in runs if r['status']=='running'),None),
         'suspended_run':next((r['id'] for r in runs if r['status']=='suspended'),None),
@@ -263,10 +262,41 @@ async def plan(body:RunInput,request:Request):
     check(body.session_id)
     sid=body.session_id
     if sid in tasks:raise HTTPException(409,'当前会话已有任务运行，请等待完成或先停止')
+    target_turn=None
+    if body.regenerate_of:
+        turn_id=body.regenerate_of
+        has_turn=any(p.get('turn_id')==turn_id for p in store.plans(sid)) or any(m.get('turn_id')==turn_id for m in store.messages(sid))
+        if not has_turn:raise HTTPException(404,'待重新生成的轮次不存在')
+        if store.turn_status(turn_id):raise HTTPException(409,'该轮方案已确认执行，不能重新生成')
+        target_turn=turn_id
+    elif body.replaces_plan:
+        old=store.plan(body.replaces_plan)
+        if old is None or old['session_id']!=sid:raise HTTPException(404,'待重新规划的方案不存在')
+        if old['status']=='confirmed':raise HTTPException(409,'该方案已确认执行，不能重新规划')
+        target_turn=old.get('turn_id')
+        if not target_turn:raise HTTPException(409,'该方案缺少轮次信息，无法重新规划')
     catalog=sorted(registry.catalog(),key=lambda x:x.get('stage',0))
     from .planner import generate_plan
+    history=store.history(sid,16,exclude_turn=target_turn)
+    memory=store.memory(sid)
+    memory['current_form']={
+        'scenario':body.scenario,'goals':body.goals.model_dump() if body.goals else {},
+    }
+    last_run_id=(memory.get('last_summary') or {}).get('run_id')
+    last_run=store.run(last_run_id) if last_run_id else None
+    if last_run and last_run['session_id']==sid and last_run['status']=='completed':
+        result=last_run['result']
+        memory['recent_execution']={
+            'requirements':result['requirements'],
+            'performance_designs':[
+                {'profile':data['profile'],'targets':data['targets'],
+                 'candidates':[{'input':c['input'],'pred':c['pred']} for c in data['candidates']]}
+                for output in result['outputs'][-6:]
+                if output['skill_id']=='performance' and (data:=output['result']['data']).get('mode')=='inverse'
+            ],
+        }
     try:
-        generated=await asyncio.wait_for(generate_plan(body.message,catalog,store.history(sid,16),store.memory(sid)),PLAN_TIMEOUT)
+        generated=await asyncio.wait_for(generate_plan(body.message,catalog,history,memory),PLAN_TIMEOUT)
     except asyncio.TimeoutError:
         raise HTTPException(504,'模型规划超时，请稍后重试') from None
     except RuntimeError as exc:
@@ -280,13 +310,19 @@ async def plan(body:RunInput,request:Request):
         disconnected=False
     if disconnected:
         return {'cancelled':True}
-    auto_title(sid,body.message)
-    payload={'request':body.model_dump(),'catalog':catalog,**generated}
-    # 用户消息先于方案/回复落库，时间线按 created 排序时才不会把方案卡放到提问之前。
-    if not body.silent:store.message(sid,'user',body.message)
-    pid=store.save_plan(sid,payload) if generated['kind']=='workflow' else None
-    store.message(sid,'assistant',generated['reply'],ref=f'plan:{pid}' if pid else None)
-    return {'id':pid,**payload}
+    if not body.silent and not target_turn:
+        auto_title(sid,body.message)
+    req=body.model_dump()
+    req.pop('regenerate_of',None)
+    req.pop('replaces_plan',None)
+    payload={'request':req,'catalog':catalog,**generated}
+    user_message=None if (body.silent or target_turn) else body.message
+    pid,turn_id=store.commit_plan_turn(sid,payload,user_message=user_message,turn_id=target_turn,supersedes=target_turn)
+    plan_id=pid if generated['kind']=='workflow' else None
+    result={'id':plan_id,'turn_id':turn_id,'supersedes':target_turn,**payload}
+    if plan_id:
+        result['plan']={'id':plan_id,'turn_id':turn_id,'status':'pending','created':store.plan(plan_id)['created'],'chosen':None}
+    return result
 
 @app.get('/api/plans/{pid}')
 def plan_detail(pid:str):
@@ -314,10 +350,16 @@ async def confirm(pid:str,body:PlanConfirmation):
     if data['status']!='pending':raise HTTPException(409,'该方案已经确认或已忽略，不能重复执行')
     candidate=next((c for c in data['payload']['candidates'] if c['id']==body.candidate_id),None)
     if candidate is None:raise HTTPException(422,'候选方案不存在')
-    if not store.claim_plan(pid,candidate):raise HTTPException(409,'该方案已经确认，不能重复执行')
     request={**data['payload']['request'],'steps':candidate['steps'],'rounds':candidate['rounds'],'plan_id':pid}
+    if 'web-search' in candidate['steps'] and candidate.get('search_query'):
+        request['search_query']=candidate['search_query']
+    if 'performance' in candidate['steps'] and candidate.get('inverse_design'):
+        request['inverse_design']=candidate['inverse_design']
     request.pop('silent',None)
-    rid=start_run(sid,request)
+    request=normalize_run_request(request)
+    rid=store.create_run(sid,request,confirmation=(pid,candidate))
+    if rid is None:raise HTTPException(409,'该方案已经确认，不能重复执行')
+    start_run(sid,request,rid=rid)
     return {'id':rid}
 @app.get('/api/runs/{rid}')
 def run_detail(rid:str):

@@ -1,6 +1,7 @@
 """Exercise the real planner, confirmation, registry and stored result without a live LLM."""
 import json
 import time
+import pytest
 
 from fastapi.testclient import TestClient
 from app import main, config
@@ -8,7 +9,8 @@ from app.model import CompatibleBackend
 from app.storage import Store
 
 
-def test_confirmed_prediction(tmp_path, monkeypatch):
+@pytest.mark.parametrize("follow_up_fails", [False, True])
+def test_confirmed_prediction(tmp_path, monkeypatch, follow_up_fails):
     monkeypatch.setattr(main, "store", Store(tmp_path / "run.db"))
     monkeypatch.setattr(
         config, "model_settings", config.ModelSettings("https://example.invalid", "test", "test")
@@ -17,6 +19,18 @@ def test_confirmed_prediction(tmp_path, monkeypatch):
 
     async def complete(self, messages, max_tokens=1200):
         context = json.loads(messages[-1]["content"])
+        if "editable" in context:
+            assert "按目标性能逆向设计" in context["skill"]["instructions"]
+            assert "input_schema" in context["skill"]
+            assert "skill_result" not in context
+            calls.append("prepare")
+            return "{}"
+        if context.get("execution"):
+            assert context["execution"]["results"][0]["status"] == "ok"
+            calls.append("follow_up")
+            if follow_up_fails:
+                raise TimeoutError("offline model timeout")
+            return json.dumps({"kind": "chat", "reply": "本次性能预测已完成。", "candidates": []})
         if "agents" in context:
             catalog = {item["id"]: item for item in context["agents"]}
             assert catalog["performance"]["status"] == "ready"
@@ -30,9 +44,7 @@ def test_confirmed_prediction(tmp_path, monkeypatch):
                     ],
                 }
             )
-        value = context["context"]["skill_result"]["data"]["pred"]["UTS"]
-        calls.append("report")
-        return f"抗拉预测 {value:.2f} MPa，未经实验验证。"
+        raise AssertionError("性能技能已经返回摘要")
 
     monkeypatch.setattr(CompatibleBackend, "complete", complete)
     with TestClient(main.app) as client:
@@ -54,9 +66,10 @@ def test_confirmed_prediction(tmp_path, monkeypatch):
                 break
             time.sleep(0.025)
         assert run["status"] == "completed"
-        assert calls == ["plan", "report"]
+        assert calls == ["plan", "prepare", "follow_up"]
         step = run["result"]["outputs"][0]
         assert step["skill_id"] == "performance"
         assert step["result"]["status"] == "ok"
         assert round(step["result"]["data"]["pred"]["EL"], 2) == 16.14
         assert "345.75 MPa" in run["result"]["conclusion"]
+        assert run["result"]["next_steps"]
