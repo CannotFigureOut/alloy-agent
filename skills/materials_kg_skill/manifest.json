@@ -7,6 +7,7 @@
   "status": "ready",
   "transport": "python",
   "entrypoint": "skills.materials_kg_skill.integration:handle",
+  "before_execute": "app.config:sync_skill_model_settings",
   "instructions": "SKILL.md",
   "input_schema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -90,6 +91,9 @@
             "type": "string"
           },
           "answer": {
+            "type": "string"
+          },
+          "summary": {
             "type": "string"
           },
           "keywords": {

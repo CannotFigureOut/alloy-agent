@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
@@ -13,6 +14,8 @@ try:  # 包内导入 / 顶层模块导入 双兼容
     from .config import get_driver, get_llm_client, get_settings
 except ImportError:  # pragma: no cover
     from config import get_driver, get_llm_client, get_settings
+
+logger = logging.getLogger(__name__)
 
 STOPWORDS = {
     "的", "了", "和", "与", "在", "是", "有", "对", "为", "中", "上", "下", "及", "或", "等",
@@ -24,21 +27,43 @@ STOPWORDS = {
 # 用于从连续中文串中切出有意义词组的虚词
 ZH_SPLIT_RE = re.compile(r"的|和|与|在|是|有|对|为|中|上|下|及|或|等|多少|什么|哪些|如何|怎么|请问|分别|以及|吗|呢")
 
-RETURN_CLAUSE = """
-RETURN k.statement AS statement,
-       k.evidence AS evidence,
-       k.paper_id AS paper_id,
-       l.title AS title,
-       collect(DISTINCT m.name) AS materials,
-       collect(DISTINCT p.name) AS properties,
-       collect(DISTINCT v.name) AS values,
-       collect(DISTINCT proc.name) AS processes,
-       score
+# Keep retrieval queries compatible with both Cypher 5 and older databases.
+# Cap input rows before expanding their directly attributed entities.
+FULLTEXT_CYPHER = """
+CALL db.index.fulltext.queryNodes('knowledge_text', $fq)
+YIELD node, score
+WITH node, score LIMIT $pool
+MATCH (l:Literature)-[:REPORTS]->(node)
+RETURN id(node) AS knowledge_id, node.statement AS statement, node.evidence AS evidence,
+       l.paper_id AS paper_id, l.title AS title, score
+LIMIT $top_k
 """
+
+KEYWORD_CYPHER = """
+MATCH (l:Literature)-[:REPORTS]->(k:Knowledge)
+WHERE any(term IN $keywords WHERE
+    toLower(k.statement) CONTAINS term OR
+    toLower(k.evidence) CONTAINS term OR
+    toLower(l.title) CONTAINS term)
+RETURN id(k) AS knowledge_id, k.statement AS statement, k.evidence AS evidence,
+       l.paper_id AS paper_id, l.title AS title
+ORDER BY CASE WHEN toLower(k.statement) CONTAINS $anchor OR toLower(l.title) CONTAINS $anchor
+              THEN 0 ELSE 1 END
+LIMIT $top_k
+"""
+
+ENTITIES_CYPHER = """
+UNWIND $ids AS knowledge_id
+MATCH (k:Knowledge) WHERE id(k) = knowledge_id
+MATCH (k)-[r:ABOUT_MATERIAL|HAS_PROPERTY]->(entity)
+RETURN knowledge_id, type(r) AS relation, entity.name AS name
+LIMIT $limit
+"""
+
 
 def extract_keywords(question: str, limit: int = 10) -> list[str]:
     """从自然语言问题中提取检索关键词（英文 token + 中文虚词切分）。"""
-    english = re.findall(r"[A-Za-z][A-Za-z0-9\-]*|\d{3,}[A-Za-z]*", question)
+    english = re.findall(r"[A-Za-z][A-Za-z0-9-]*|\d{3,}(?:[-–][A-Za-z][A-Za-z0-9]*|[A-Za-z]*)", question)
     chinese: list[str] = []
     for segment in re.findall(r"[\u4e00-\u9fff]+", question):
         for part in ZH_SPLIT_RE.split(segment):
@@ -51,7 +76,9 @@ def extract_keywords(question: str, limit: int = 10) -> list[str]:
                 chinese.extend(part[i : i + 4] for i in range(0, min(len(part), 12), 3))
 
     keywords: list[str] = []
-    for word in english + chinese:
+    grades = [match.group(1) for word in english
+              if (match := re.fullmatch(r"(\d{3,})[-–][A-Za-z][A-Za-z0-9]*", word))]
+    for word in english + grades + chinese:
         if len(word) < 2 or word.lower() in STOPWORDS or word in keywords:
             continue
         keywords.append(word)
@@ -64,9 +91,11 @@ def _lucene_query(keywords: list[str]) -> str:
 
 
 def _run_rows(cypher: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+    from neo4j import Query
+
     s = get_settings()
     with get_driver().session(database=s.neo4j_database) as session:
-        return session.run(cypher, **params).data()
+        return session.run(Query(cypher, timeout=10), **params).data()
 
 
 def retrieve_context(question: str, top_k: int | None = None) -> dict[str, Any]:
@@ -83,49 +112,65 @@ def retrieve_context(question: str, top_k: int | None = None) -> dict[str, Any]:
     method = "none"
 
     if keywords:
-        # 路径 1：全文索引（需要先调用 kg_builder.ensure_indexes()）
-        try:
-            cypher = """
-            CALL db.index.fulltext.queryNodes('knowledge_text', $fq) YIELD node AS k, score
-            MATCH (k)<-[:REPORTS]-(l:Literature)
-            OPTIONAL MATCH (k)-[:ABOUT_MATERIAL]->(m:Material)
-            OPTIONAL MATCH (k)-[:HAS_PROPERTY]->(p:Property)
-            OPTIONAL MATCH (p)-[:HAS_VALUE]->(v:Value)
-            OPTIONAL MATCH (m)-[:PROCESSED_BY]->(proc:Process)
-            WITH k, l, m, p, v, proc, score
-            """ + RETURN_CLAUSE + """
-            ORDER BY score DESC
-            LIMIT $top_k
-            """
-            rows = _run_rows(cypher, {"fq": _lucene_query(keywords), "top_k": k})
-            snippets = _normalize_rows(rows)
-            method = "fulltext" if snippets else "none"
-        except Exception:  # noqa: BLE001
-            snippets = []
+        from neo4j.exceptions import Neo4jError
 
-        # 路径 2：属性包含匹配（对中文更稳，全文索引未建或召回为空时启用）
-        if not snippets:
+        try:
+            snippets = _normalize_rows(_run_rows(FULLTEXT_CYPHER, {
+                "fq": _lucene_query(keywords), "pool": k * 4, "top_k": k,
+            }))
+        except Neo4jError as exc:
+            text = str(exc).lower()
+            code = exc.code or ""
+            if "timedout" in code.lower() or any(
+                marker in text for marker in ("dbms.transaction.timeout", "transaction timed out")
+            ):
+                raise TimeoutError("全文检索超时") from exc
+            index_unavailable = (
+                code in ("Neo.ClientError.Schema.IndexNotFound", "Neo.ClientError.Procedure.ProcedureNotFound")
+                or "knowledge_text" in text and any(
+                    marker in text for marker in ("no such", "not found", "not online", "does not exist")
+                )
+            )
+            unsupported_call = code in (
+                "Neo.ClientError.Statement.SyntaxError", "Neo.ClientError.Statement.TypeError",
+            )
+            if not (index_unavailable or unsupported_call):
+                raise
+            logger.warning("Knowledge graph full-text retrieval failed (%s): %s",
+                           code, str(exc).splitlines()[0][:300])
+
+        if snippets:
+            method = "fulltext"
+        else:
             try:
-                cypher = f"""
-                MATCH (k:Knowledge)<-[:REPORTS]-(l:Literature)
-                WHERE any(kw IN $keywords WHERE
-                    toLower(k.statement) CONTAINS toLower(kw) OR
-                    toLower(coalesce(k.evidence, '')) CONTAINS toLower(kw) OR
-                    toLower(coalesce(l.title, '')) CONTAINS toLower(kw))
-                WITH k, l, 1.0 AS score
-                OPTIONAL MATCH (k)-[:ABOUT_MATERIAL]->(m:Material)
-                OPTIONAL MATCH (k)-[:HAS_PROPERTY]->(p:Property)
-                OPTIONAL MATCH (p)-[:HAS_VALUE]->(v:Value)
-                OPTIONAL MATCH (m)-[:PROCESSED_BY]->(proc:Process)
-                {RETURN_CLAUSE}
-                ORDER BY score DESC
-                LIMIT $top_k
-                """
-                rows = _run_rows(cypher, {"keywords": keywords, "top_k": k})
-                snippets = _normalize_rows(rows)
-                method = "contains" if snippets else "none"
-            except Exception:  # noqa: BLE001
-                snippets = []
+                rows = _run_rows(KEYWORD_CYPHER, {
+                    "keywords": [word.lower() for word in keywords],
+                    "anchor": keywords[0].lower(),
+                    "top_k": k,
+                })
+            except Neo4jError as exc:
+                if exc.code == "Neo.ClientError.Statement.SyntaxError":
+                    logger.warning("Knowledge graph keyword Cypher rejected: %s",
+                                   str(exc).splitlines()[0][:300])
+                raise
+            snippets = _normalize_rows(rows)
+            method = "contains" if snippets else "none"
+
+        by_id = {item["knowledge_id"]: item for item in snippets if item["knowledge_id"] is not None}
+        if by_id:
+            try:
+                entities = _run_rows(ENTITIES_CYPHER, {"ids": list(by_id), "limit": k * 24})
+            except Neo4jError as exc:
+                logger.warning("Knowledge graph entity enrichment unavailable (%s)", exc.code)
+            else:
+                for entity in entities:
+                    item = by_id.get(entity["knowledge_id"])
+                    name = entity.get("name")
+                    if item is None or not isinstance(name, str) or not name:
+                        continue
+                    field = "materials" if entity["relation"] == "ABOUT_MATERIAL" else "properties"
+                    if name not in item[field] and len(item[field]) < 12:
+                        item[field].append(name)
 
     return {
         "question": question,
@@ -144,8 +189,9 @@ def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         result.append(
             {
-                "statement": row.get("statement", ""),
-                "evidence": row.get("evidence") or "",
+                "knowledge_id": row.get("knowledge_id"),
+                "statement": str(row["statement"])[:1200],
+                "evidence": str(row.get("evidence") or "")[:1600],
                 "paper_id": row.get("paper_id") or "",
                 "title": row.get("title") or "",
                 "materials": _unique(row.get("materials")),
@@ -235,20 +281,33 @@ def rag_query(question: str, top_k: int | None = None, include_context: bool = F
             "method": retrieval["method"],
         }
     else:
-        client = get_llm_client()
-        s = get_settings()
-        response = client.chat.completions.create(
-            model=s.llm_model,
-            messages=_build_answer_messages(question, retrieval["context"]),
-            temperature=s.temperature,
-        )
+        warnings = []
+        try:
+            client = get_llm_client().with_options(timeout=22, max_retries=0)
+            s = get_settings()
+            response = client.chat.completions.create(
+                model=s.llm_model,
+                messages=_build_answer_messages(question, retrieval["context"]),
+                temperature=s.temperature,
+                max_tokens=1200,
+            )
+            answer = (response.choices[0].message.content or "").strip()
+            if not answer:
+                raise ValueError("empty graph answer")
+        except Exception:
+            warnings.append("问答模型暂时不可用或未返回内容，已保留图谱检索证据。")
+            answer = "已检索到以下图谱陈述：\n" + "\n".join(
+                f"- {item['statement']} [来源 {i}]"
+                for i, item in enumerate(retrieval["snippets"], start=1)
+            )
         result = {
             "question": question,
-            "answer": (response.choices[0].message.content or "").strip(),
+            "answer": answer,
             "sources": sources,
             "keywords": retrieval["keywords"],
             "retrieved": len(retrieval["snippets"]),
             "method": retrieval["method"],
+            "warnings": warnings,
         }
 
     if include_context:

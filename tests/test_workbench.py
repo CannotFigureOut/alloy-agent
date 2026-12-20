@@ -203,12 +203,12 @@ def test_graph_navigation_endpoints_forward_to_skill(monkeypatch):
     monkeypatch.setattr(
         visualization,
         "list_papers",
-        lambda direction: [{"paper_id": "P001", "title": "示例文献"}],
+        lambda direction, perspective=None: [{"paper_id": "P001", "title": "示例文献"}],
     )
     captured = {}
 
-    def fake_subgraph(paper_ids, limit):
-        captured["args"] = (paper_ids, limit)
+    def fake_subgraph(paper_ids, limit, *, perspective=None, direction=None):
+        captured["args"] = (paper_ids, limit, perspective, direction)
         return {
             "nodes": [],
             "links": [],
@@ -237,10 +237,14 @@ def test_graph_navigation_endpoints_forward_to_skill(monkeypatch):
 
     response = client.post(
         "/api/workbench/knowledge-graph/navigation/subgraph",
-        json={"paper_ids": [" P001 ", "P001", "P002"], "limit": 100},
+        json={"paper_ids": [" P001 ", "P001", "P002"], "limit": 100, "perspective": "工艺设计", "direction": "焊接工艺"},
     )
     assert response.status_code == 200
-    assert captured["args"] == (["P001", "P002"], 100)
+    assert captured["args"] == (["P001", "P002"], 100, "工艺设计", "焊接工艺")
+
+    unfiltered = client.post("/api/workbench/knowledge-graph/navigation/subgraph", json={})
+    assert unfiltered.status_code == 200
+    assert captured["args"] == ([], 500, None, None)
 
     invalid = client.post(
         "/api/workbench/knowledge-graph/navigation/subgraph",
@@ -307,3 +311,39 @@ def test_rejects_unsafe_ids_and_graphrag_without_pdf(monkeypatch, tmp_path):
     )
     assert response.status_code == 404
     assert "需要先上传" in response.json()["detail"]
+
+def test_graph_generation_distinguishes_query_errors_from_connection_failure(monkeypatch, caplog):
+    from neo4j.exceptions import Neo4jError
+    from skills.materials_kg_skill import visualization
+
+    class QuerySyntaxError(Neo4jError):
+        code = "Neo.ClientError.Statement.SyntaxError"
+
+    def invalid_query(*args, **kwargs):
+        raise QuerySyntaxError("private query details")
+
+    monkeypatch.setattr(visualization, "subgraph_snapshot", invalid_query)
+    response = client.post("/api/workbench/knowledge-graph/navigation/subgraph", json={})
+    assert response.status_code == 500
+    assert "图谱查询执行失败" in response.json()["detail"]
+    assert "private query details" not in response.text
+    assert "Neo.ClientError.Statement.SyntaxError" in caplog.text
+
+
+def test_graph_qa_reports_query_failure_separately(monkeypatch, caplog):
+    from neo4j.exceptions import Neo4jError
+    from skills.materials_kg_skill import rag_query
+
+    class QueryError(Neo4jError):
+        code = "Neo.ClientError.Statement.TypeError"
+
+    def broken(*args, **kwargs):
+        raise QueryError("private graph query details")
+
+    monkeypatch.setattr(rag_query, "rag_query", broken)
+    response = client.post("/api/workbench/knowledge-graph/query",
+                           json={"question": "6082-T6 的抗拉强度是多少？", "top_k": 5})
+    assert response.status_code == 500
+    assert "问答查询执行失败" in response.json()["detail"]
+    assert "private graph query details" not in response.text
+    assert "Neo.ClientError.Statement.TypeError" in caplog.text

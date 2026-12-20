@@ -142,7 +142,10 @@ def get_driver() -> Any:
             from neo4j import GraphDatabase
         except ImportError as exc:
             raise RuntimeError("缺少依赖 neo4j，请先运行 pip install neo4j") from exc
-        _driver = GraphDatabase.driver(s.neo4j_uri, auth=(s.neo4j_user, s.neo4j_password))
+        _driver = GraphDatabase.driver(
+            s.neo4j_uri, auth=(s.neo4j_user, s.neo4j_password),
+            connection_timeout=5, connection_acquisition_timeout=8,
+        )
     return _driver
 
 

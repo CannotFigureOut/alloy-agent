@@ -31,6 +31,9 @@ class Registry:
         if s['status']=='planned':
             result={'status':'not_implemented','skill_id':skill_id,'data':{},'evidence':[], 'warnings':['功能尚未实现；无材料预测值、文献值或实测值。']}
         elif s['transport']=='python':
+            if setup:=s.get('before_execute'):
+                setup_module,setup_name=setup.split(':')
+                getattr(importlib.import_module(setup_module),setup_name)()
             module,name=s['entrypoint'].split(':')
             # 只有服务器运维者能安装插件；请求不能传入模块或脚本路径。
             handler=getattr(importlib.import_module(module),name)

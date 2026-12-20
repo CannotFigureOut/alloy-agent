@@ -50,3 +50,27 @@ def save_model_settings(settings):
 
 def active_mode():
     return 'openai' if model_settings.base_url and model_settings.model_name else MODE
+
+
+def sync_skill_model_settings():
+    """Publish the host model settings to the Skill without editing Skill files."""
+    settings = model_settings
+    from skills.materials_kg_skill import config as kg_config
+
+    values = {
+        "MODEL_BASE_URL": settings.base_url,
+        "MODEL_API_KEY": settings.api_key,
+        "MODEL_NAME": settings.model_name,
+        "LLM_BASE_URL": settings.base_url,
+        "LLM_API_KEY": settings.api_key,
+        "LLM_MODEL": settings.model_name,
+    }
+    changed = any(os.environ.get(key, "") != value for key, value in values.items())
+    for key, value in values.items():
+        if value:
+            os.environ[key] = value
+    if changed:
+        # The Skill intentionally caches its client.  Reset only that cache when
+        # the host model configuration changes; keep the Neo4j driver alive.
+        kg_config._llm_client = None
+    return kg_config.get_settings(refresh=True)

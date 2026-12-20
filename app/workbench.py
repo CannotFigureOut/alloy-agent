@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import base64
 import binascii
+import asyncio
 import importlib
 import importlib.util
+import logging
 import os
 import re
 from pathlib import Path
@@ -19,8 +21,9 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 
-from .config import ROOT
+from .config import ROOT, sync_skill_model_settings as _sync_skill_model_settings
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/workbench", tags=["skill-workbench"])
 UPLOAD_DIR = ROOT / "data" / "workbench_uploads"
 LITERATURE_ROOT = ROOT / "skills" / "alloy-literature-search" / "runtime"
@@ -80,20 +83,23 @@ class SyncRequest(BaseModel):
 
 
 class GraphSubgraphRequest(BaseModel):
-    paper_ids: list[str] = Field(min_length=1, max_length=200)
+    perspective: str | None = Field(None, max_length=200)
+    direction: str | None = Field(None, max_length=200)
+    paper_ids: list[str] = Field(default_factory=list)
     limit: int = Field(500, ge=1, le=1000)
+
+    @field_validator("perspective", "direction")
+    @classmethod
+    def clean_scope(cls, value):
+        return (value or "").strip() or None
 
     @field_validator("paper_ids")
     @classmethod
     def clean_paper_ids(cls, value):
-        cleaned = [
-            item.strip() for item in value if isinstance(item, str) and item.strip()
-        ]
-        if not cleaned:
-            raise ValueError("至少选择一篇文献")
-        if len(cleaned) > 200:
-            raise ValueError("最多选择 200 篇文献")
-        return list(dict.fromkeys(cleaned))
+        cleaned = list(dict.fromkeys(item.strip() for item in value if item.strip()))
+        if value and not cleaned:
+            raise ValueError("文献 ID 不能为空")
+        return cleaned
 
 
 def _safe_paper_id(value: str) -> str:
@@ -124,29 +130,6 @@ def _skill_error(exc: Exception, fallback: str = "Skill 执行失败") -> HTTPEx
         )
     return HTTPException(status, text[:4000])
 
-
-def _sync_skill_model_settings():
-    """Publish the host model settings to the Skill without editing Skill files."""
-    from . import config as host
-    from skills.materials_kg_skill import config as kg_config
-
-    values = {
-        "MODEL_BASE_URL": host.model_settings.base_url,
-        "MODEL_API_KEY": host.model_settings.api_key,
-        "MODEL_NAME": host.model_settings.model_name,
-        "LLM_BASE_URL": host.model_settings.base_url,
-        "LLM_API_KEY": host.model_settings.api_key,
-        "LLM_MODEL": host.model_settings.model_name,
-    }
-    changed = any(os.environ.get(key, "") != value for key, value in values.items())
-    for key, value in values.items():
-        if value:
-            os.environ[key] = value
-    if changed:
-        # The Skill intentionally caches its client.  Reset only that cache when
-        # the host model configuration changes; keep the Neo4j driver alive.
-        kg_config._llm_client = None
-    return kg_config.get_settings(refresh=True)
 
 
 def _paper_payload(paper: dict) -> dict:
@@ -368,14 +351,21 @@ def literature_source(paper_id: str, kind: Literal["markdown", "pdf"]):
 
 
 @router.post("/knowledge-graph/query")
-def knowledge_graph_query(body: GraphQueryRequest):
+async def knowledge_graph_query(body: GraphQueryRequest):
     try:
         _sync_skill_model_settings()
         from skills.materials_kg_skill.rag_query import rag_query
 
-        return rag_query(body.question, top_k=body.top_k, include_context=True)
+        return await asyncio.wait_for(
+            asyncio.to_thread(rag_query, body.question, top_k=body.top_k, include_context=True),
+            timeout=55,
+        )
     except Exception as exc:
-        raise _skill_error(exc, "知识图谱问答失败") from None
+        from skills.materials_kg_skill.integration import _runtime_error
+
+        error = _runtime_error(body.question, exc)["error"]
+        status = {"QueryTimeout": 504, "GraphQueryFailed": 500}.get(error["code"], 503)
+        raise HTTPException(status, error["message"]) from None
 
 
 @router.get("/knowledge-graph/navigation/perspectives")
@@ -403,12 +393,15 @@ def knowledge_graph_directions(perspective: str = Query(min_length=1, max_length
 
 
 @router.get("/knowledge-graph/navigation/papers")
-def knowledge_graph_papers(direction: str = Query(min_length=1, max_length=200)):
+def knowledge_graph_papers(
+    direction: str = Query(min_length=1, max_length=200),
+    perspective: str | None = Query(None, max_length=200),
+):
     direction = direction.strip()
     try:
         from skills.materials_kg_skill.visualization import list_papers
 
-        papers = list_papers(direction)
+        papers = list_papers(direction, perspective)
         return {"direction": direction, "count": len(papers), "papers": papers}
     except Exception as exc:
         raise _skill_error(exc, "读取方向文献失败") from None
@@ -419,9 +412,28 @@ def knowledge_graph_subgraph(body: GraphSubgraphRequest):
     try:
         from skills.materials_kg_skill.visualization import subgraph_snapshot
 
-        return subgraph_snapshot(body.paper_ids, body.limit)
-    except Exception as exc:
+        return subgraph_snapshot(body.paper_ids, body.limit, perspective=body.perspective,
+                                 direction=body.direction)
+    except ValueError as exc:
         raise _skill_error(exc, "绘制聚合知识图谱失败") from None
+    except Exception as exc:
+        from neo4j.exceptions import AuthError, Neo4jError, ServiceUnavailable, SessionExpired
+        from skills.materials_kg_skill.visualization import Neo4jNotConfigured
+
+        code = str(getattr(exc, "code", "") or "")
+        logger.warning("Graph generation failed: %s %s", type(exc).__name__, code)
+        if "timedout" in code.lower() or isinstance(exc, TimeoutError):
+            raise HTTPException(504, "生成图谱超时，请稍后重试或缩小文献范围。") from None
+        if isinstance(exc, Neo4jNotConfigured):
+            raise HTTPException(503, "Neo4j 尚未配置，请检查服务端连接设置。") from None
+        if isinstance(exc, AuthError):
+            raise HTTPException(503, "Neo4j 身份验证失败，请检查服务端凭据。") from None
+        if isinstance(exc, (ServiceUnavailable, SessionExpired, OSError)):
+            raise HTTPException(503, "无法连接 Neo4j，请确认服务已启动。") from None
+        if isinstance(exc, Neo4jError):
+            raise HTTPException(500, "Neo4j 已连接，但图谱查询执行失败，请查看服务日志中的错误代码。") from None
+        logger.exception("Unexpected graph generation failure")
+        raise HTTPException(500, "图谱生成失败，请查看服务日志。") from None
 
 
 @router.post("/knowledge-graph/indexes")
