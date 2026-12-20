@@ -352,12 +352,24 @@ def literature_source(paper_id: str, kind: Literal["markdown", "pdf"]):
 
 @router.post("/knowledge-graph/query")
 async def knowledge_graph_query(body: GraphQueryRequest):
+    return await _query_graph(body, evidence_only=False)
+
+
+@router.post("/knowledge-graph/evidence")
+async def knowledge_graph_evidence(body: GraphQueryRequest):
+    """Return the graph's evidence without passing it to a language model."""
+    return await _query_graph(body, evidence_only=True)
+
+
+async def _query_graph(body: GraphQueryRequest, *, evidence_only: bool):
     try:
-        _sync_skill_model_settings()
+        if not evidence_only:
+            _sync_skill_model_settings()
         from skills.materials_kg_skill.rag_query import rag_query
 
+        options = {"evidence_only": True} if evidence_only else {}
         return await asyncio.wait_for(
-            asyncio.to_thread(rag_query, body.question, top_k=body.top_k, include_context=True),
+            asyncio.to_thread(rag_query, body.question, top_k=body.top_k, include_context=True, **options),
             timeout=55,
         )
     except Exception as exc:

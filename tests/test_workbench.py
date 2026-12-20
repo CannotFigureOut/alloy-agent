@@ -27,7 +27,10 @@ def test_literature_stats_exposes_bundled_library():
     data = response.json()
     assert data["markdown_count"] >= 154
     assert data["pdf_total_count"] > 0
-    assert data["pdf_lfs_missing"] > 0
+    # A fully populated checkout has no unresolved Git LFS pointers.
+    pdfs = list((workbench.LITERATURE_ROOT / "sources").glob("*.pdf"))
+    assert data["pdf_total_count"] == len(pdfs)
+    assert data["pdf_lfs_missing"] == sum(workbench._is_lfs_pointer(p) for p in pdfs)
     assert data["pdf_count"] + data["pdf_lfs_missing"] == data["pdf_total_count"]
     database = workbench.LITERATURE_ROOT / "data" / "alloy_literature.sqlite"
     database_lfs_missing = workbench._is_lfs_pointer(database)
@@ -193,6 +196,27 @@ def test_graph_query_calls_public_skill_api(monkeypatch):
     assert response.status_code == 200
     assert response.json()["answer"] == "图谱回答"
     assert response.json()["question"] == "6082 的强度？"
+
+
+def test_local_graph_evidence_does_not_use_model(monkeypatch):
+    from app import workbench
+    from skills.materials_kg_skill import rag_query
+
+    def forbidden():
+        raise AssertionError("Local evidence must not use the model")
+
+    monkeypatch.setattr(workbench, "_sync_skill_model_settings", forbidden)
+    monkeypatch.setattr(rag_query, "get_llm_client", forbidden)
+    monkeypatch.setattr(rag_query, "retrieve_context", lambda question, top_k: {
+        "snippets": [{"statement": "6082 时效", "title": "示例文献", "paper_id": "P001"}],
+        "context": "图谱证据", "method": "fulltext", "keywords": ["6082"],
+    })
+    result = client.post("/api/workbench/knowledge-graph/evidence", json={"question": "6082 的强度？"})
+    assert result.status_code == 200
+    data = result.json()
+    assert data["sources"][0]["paper_id"] == "P001"
+    assert data["context"] == "图谱证据" and "[来源 1]" in data["answer"]
+    assert not data["warnings"]
 
 
 def test_graph_navigation_endpoints_forward_to_skill(monkeypatch):

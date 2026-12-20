@@ -268,6 +268,12 @@
         <form id="kg-query-form" class="tool-form">
           <label class="grow">问题<textarea id="kg-question" required maxlength="6000" placeholder="例如：6082-T6 的抗拉强度是多少？来源是什么？"></textarea></label>
           <label>召回数<input id="kg-top-k" type="number" min="1" max="15" value="5"></label>
+          <label>回答方式
+            <select id="kg-mode">
+              <option value="evidence">仅查本机证据</option>
+              <option value="query">发送证据给模型归纳</option>
+            </select>
+          </label>
           <button type="submit">查询图谱</button>
         </form>
         <p id="kg-query-feedback" class="feedback"></p>
@@ -350,6 +356,6 @@
   </div>
   <script src="/static/graph-layout.js"></script>
   <script src="/static/app.js"></script>
-  <script src="/static/workbench.js"></script>
+  <script src="/static/workbench.js?v=local-graph-1"></script>
 </body>
 </html>

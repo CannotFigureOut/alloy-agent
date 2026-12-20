@@ -97,8 +97,45 @@ document.querySelectorAll('[data-workbench-tab]').forEach(button=>button.onclick
 
 // ------------------------------ Direct graph Q&A ------------------------------
 wb('#kg-query-form').onsubmit=async event=>{
-  event.preventDefault();const form=event.currentTarget;setFormBusy(form,true);showFeedback('#kg-query-feedback','正在检索知识图谱并生成回答…');wb('#kg-answer').replaceChildren();
-  try{const result=await api('/api/workbench/knowledge-graph/query',{question:wb('#kg-question').value.trim(),top_k:Number(wb('#kg-top-k').value)},{timeout:60000});showFeedback('#kg-query-feedback',`召回 ${result.retrieved} 条 · ${result.method} · 关键词：${(result.keywords||[]).join('、')}`);const answer=document.createElement('article');answer.textContent=result.answer;wb('#kg-answer').append(answer);for(const warning of result.warnings||[]){const note=document.createElement('p');note.className='warning-text';note.textContent=warning;wb('#kg-answer').append(note)}if(result.sources?.length){const list=document.createElement('ul');for(const source of result.sources){const li=document.createElement('li');li.textContent=`[来源 ${source.index}] ${source.title} (${source.paper_id})`;list.append(li)}wb('#kg-answer').append(list)}const details=document.createElement('details'),summary=document.createElement('summary'),pre=document.createElement('pre');summary.textContent='查看原始检索上下文';pre.textContent=result.context||'（无）';details.append(summary,pre);wb('#kg-answer').append(details)}catch(e){showFeedback('#kg-query-feedback',e.message,true)}finally{setFormBusy(form,false)}
+  event.preventDefault();
+  const form=event.currentTarget;
+  const local=wb('#kg-mode').value!=='query';
+  const path=local?'/api/workbench/knowledge-graph/evidence':'/api/workbench/knowledge-graph/query';
+  setFormBusy(form,true);
+  showFeedback('#kg-query-feedback',local?'正在查找本机图谱证据…':'正在检索图谱并请求模型归纳…');
+  wb('#kg-answer').replaceChildren();
+  try{
+    const result=await api(path,{question:wb('#kg-question').value.trim(),top_k:Number(wb('#kg-top-k').value)},{timeout:60000});
+    const mode=local?'仅查本机证据':result.warnings?.length?'模型未返回结果，已展示证据':'模型问答';
+    showFeedback('#kg-query-feedback',`${mode} · 召回 ${result.retrieved} 条 · ${result.method} · 关键词 ${(result.keywords||[]).join('、')}`);
+    const answer=document.createElement('article');
+    answer.textContent=result.answer;
+    wb('#kg-answer').append(answer);
+    for(const warning of result.warnings||[]){
+      const note=document.createElement('p');
+      note.className='warning-text';
+      note.textContent=warning;
+      wb('#kg-answer').append(note);
+    }
+    if(result.sources?.length){
+      const list=document.createElement('ul');
+      for(const source of result.sources){
+        const li=document.createElement('li');
+        li.textContent=`[来源 ${source.index}] ${source.title} (${source.paper_id})`;
+        list.append(li);
+      }
+      wb('#kg-answer').append(list);
+    }
+    const details=document.createElement('details'),summary=document.createElement('summary'),pre=document.createElement('pre');
+    summary.textContent='查看原始检索上下文';
+    pre.textContent=result.context||'（无）';
+    details.append(summary,pre);
+    wb('#kg-answer').append(details);
+  }catch(e){
+    showFeedback('#kg-query-feedback',e.message,true);
+  }finally{
+    setFormBusy(form,false);
+  }
 };
 
 // ------------------------------ Upload, parse, edit and build ------------------------------

@@ -41,7 +41,9 @@ LIMIT $top_k
 
 KEYWORD_CYPHER = """
 MATCH (l:Literature)-[:REPORTS]->(k:Knowledge)
-WHERE any(term IN $keywords WHERE
+WHERE (size($grades) = 0 OR any(grade IN $grades WHERE
+    k.statement CONTAINS grade OR k.evidence CONTAINS grade OR l.title CONTAINS grade))
+AND any(term IN $keywords WHERE
     toLower(k.statement) CONTAINS term OR
     toLower(k.evidence) CONTAINS term OR
     toLower(l.title) CONTAINS term)
@@ -85,9 +87,33 @@ def extract_keywords(question: str, limit: int = 10) -> list[str]:
     return keywords[:limit]
 
 
-def _lucene_query(keywords: list[str]) -> str:
+def _alloy_grades(question: str) -> list[str]:
+    """只约束明确的四位铝合金牌号，避免把年份、时长和强度当作牌号。"""
+    matches = re.finditer(
+        r"(?<![a-z0-9.])(?:aa\s*([1-8]\d{3})(?!\d)|([1-8]\d{3})"
+        r"(?=\s*(?:[-–]?\s*(?:[th]\d+|[ofw]\b)|铝|合金|alloy\b|的|$|"
+        r"(?:与|和|、|/|及|vs\.?)\s*(?:aa\s*)?[1-8]\d{3})))",
+        question, re.IGNORECASE,
+    )
+    return list(dict.fromkeys(m[1] or m[2] for m in matches))
+
+
+def _lucene_query(keywords: list[str], grades: list[str] | None = None) -> str:
     escaped = [kw.replace('"', r'\"') for kw in keywords[:8]]
-    return " OR ".join(f'"{kw}"' for kw in escaped) if escaped else ""
+    terms = " OR ".join(f'"{kw}"' for kw in escaped)
+    if not grades:
+        return terms
+    # Require a grade match before ranking by temper, process and property.
+    required = " OR ".join(f'"{g}" OR "AA{g}"' for g in grades)
+    # Long Chinese phrases often match publication titles. Prefer measurements
+    # that mention both the requested property and the processing step.
+    properties = ("屈服强度", "抗拉强度", "延伸率", "伸长率", "硬度", "疲劳寿命", "导电率")
+    processes = ("时效", "固溶", "淬火", "轧制", "挤压", "焊接", "压铸", "铸造", "退火")
+    for group, weight in ((properties, 5), (processes, 3)):
+        for term in group:
+            if any(term in kw for kw in keywords):
+                terms += f' OR "{term}"^{weight}'
+    return f'+({required}) ({terms})'
 
 
 def _run_rows(cypher: str, params: dict[str, Any]) -> list[dict[str, Any]]:
@@ -114,9 +140,10 @@ def retrieve_context(question: str, top_k: int | None = None) -> dict[str, Any]:
     if keywords:
         from neo4j.exceptions import Neo4jError
 
+        grades = _alloy_grades(question)
         try:
             snippets = _normalize_rows(_run_rows(FULLTEXT_CYPHER, {
-                "fq": _lucene_query(keywords), "pool": k * 4, "top_k": k,
+                "fq": _lucene_query(keywords, grades), "pool": k * 4, "top_k": k,
             }))
         except Neo4jError as exc:
             text = str(exc).lower()
@@ -145,6 +172,7 @@ def retrieve_context(question: str, top_k: int | None = None) -> dict[str, Any]:
             try:
                 rows = _run_rows(KEYWORD_CYPHER, {
                     "keywords": [word.lower() for word in keywords],
+                    "grades": grades,
                     "anchor": keywords[0].lower(),
                     "top_k": k,
                 })
@@ -253,13 +281,15 @@ def _build_answer_messages(question: str, context: str) -> list[dict[str, str]]:
     ]
 
 
-def rag_query(question: str, top_k: int | None = None, include_context: bool = False) -> dict[str, Any]:
+def rag_query(question: str, top_k: int | None = None, include_context: bool = False,
+              *, evidence_only: bool = False) -> dict[str, Any]:
     """基于知识图谱回答问题。
 
     Args:
         question: 用户自然语言问题。
         top_k: 召回知识条数，默认取配置 TOP_K。
         include_context: 返回结果中是否附带原始 context（调试用）。
+        evidence_only: 仅返回本地图谱的陈述和出处，跳过外部问答模型。
 
     Returns:
         {"question", "answer", "sources", "keywords", "retrieved", "method", ("context")}
@@ -282,20 +312,23 @@ def rag_query(question: str, top_k: int | None = None, include_context: bool = F
         }
     else:
         warnings = []
-        try:
-            client = get_llm_client().with_options(timeout=22, max_retries=0)
-            s = get_settings()
-            response = client.chat.completions.create(
-                model=s.llm_model,
-                messages=_build_answer_messages(question, retrieval["context"]),
-                temperature=s.temperature,
-                max_tokens=1200,
-            )
-            answer = (response.choices[0].message.content or "").strip()
+        answer = ""
+        if not evidence_only:
+            try:
+                client = get_llm_client().with_options(timeout=22, max_retries=0)
+                s = get_settings()
+                response = client.chat.completions.create(
+                    model=s.llm_model,
+                    messages=_build_answer_messages(question, retrieval["context"]),
+                    temperature=s.temperature,
+                    max_tokens=1200,
+                )
+                answer = (response.choices[0].message.content or "").strip()
+            except Exception:
+                logger.warning("Graph answer generation failed. Returning local evidence.")
             if not answer:
-                raise ValueError("empty graph answer")
-        except Exception:
-            warnings.append("问答模型暂时不可用或未返回内容，已保留图谱检索证据。")
+                warnings.append("问答模型暂时不可用或未返回内容，已保留图谱检索证据。")
+        if not answer:
             answer = "已检索到以下图谱陈述：\n" + "\n".join(
                 f"- {item['statement']} [来源 {i}]"
                 for i, item in enumerate(retrieval["snippets"], start=1)

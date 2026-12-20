@@ -258,6 +258,21 @@ def test_graph_navigation_validates_inputs():
         visualization.subgraph_snapshot(["P001"], limit=0)
 
 
+def test_retrieval_restricts_explicit_grades_without_treating_units_as_alloys():
+    from skills.materials_kg_skill import rag_query
+
+    question = "6082 铝合金人工时效对屈服强度有什么影响？"
+    grades = rag_query._alloy_grades(question)
+    assert grades == ["6082"]
+    query = rag_query._lucene_query(rag_query.extract_keywords(question), grades)
+    assert query.startswith('+("6082" OR "AA6082")')
+    assert '"屈服强度"^' in query and '"时效"^' in query
+    assert rag_query._alloy_grades("AA6061-T6 与 6082-T6 的区别") == ["6061", "6082"]
+    assert rag_query._alloy_grades("比较 6061 和 6082 铝合金") == ["6061", "6082"]
+    assert not rag_query._alloy_grades("2024 年的文献中，1000 h 后能否达到 1200 MPa？")
+    assert rag_query._lucene_query(["时效", "硬度"], []) == '"时效" OR "硬度"'
+
+
 def test_retrieval_limits_expansion_and_preserves_evidence_on_model_timeout(monkeypatch):
     from types import SimpleNamespace
     from skills.materials_kg_skill import rag_query
@@ -284,6 +299,7 @@ def test_retrieval_limits_expansion_and_preserves_evidence_on_model_timeout(monk
     assert result["sources"][0]["paper_id"] == "P001"
     assert result["warnings"]
     assert calls[0][1]["pool"] == 12
+    assert calls[1][1]["grades"] == ["6082"]
     assert "LIMIT $top_k" in calls[0][0]
     assert "ABOUT_MATERIAL" not in calls[0][0]
     assert "ABOUT_MATERIAL" not in calls[1][0]
