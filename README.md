@@ -4,6 +4,12 @@
 
 目前已实现前后端交互、模型设置、语义规划、Python/MCP 插件接口和 SQLite 持久化。第 4 阶段已接入 AlloyPilot 性能预测，其他尚未接入的阶段返回 `not_implemented`。预测仅供候选筛选，需实验复核。
 
+## 工作台版本
+
+当前发布分支为 **AlloyPilot v1.1**。在包含性能预测的流程中，返回结构化配方后，对话里可直接切换候选、对比成分与工艺、核对预测值与目标的差距。复制当前方案或导出 Markdown 时会包含实际配方，原有分析和证据保留在“运行报告”内。
+
+参阅[版本记录与回退方法](docs/alloypilot-versions.md)。组员可在[组内 Windows 下载页](https://github.com/ruanjl22/AlloyPilot-Windows/releases/latest)获取完整启动包，需要被授予私有仓库的读取权限。以下步骤适用于从源码运行。
+
 ## 快速启动
 
 先安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，确保终端可执行 `uv --version`。项目使用 Python 3.12，启动脚本通过 uv 准备解释器、创建或同步 `.venv`，并按 `uv.lock` 安装运行依赖。

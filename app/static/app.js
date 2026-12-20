@@ -1173,7 +1173,12 @@ function updateChatHeader() {
     if (activity) running.textContent = activity.kind === 'planning' ? '规划中' : '执行中';
   }
   const exportButton = $('#export-report');
-  if (exportButton) exportButton.hidden = !canExportReport();
+  if (exportButton) {
+    exportButton.hidden = !canExportReport();
+    const hasDesign = !!messagesBox()?.querySelector('.ds-ready');
+    exportButton.textContent = hasDesign ? '导出全部方案' : messagesBox()?.querySelector('.ds-empty') ? '导出运行报告' : '导出报告';
+    exportButton.title = hasDesign ? '导出本次会话的所有配方、工艺与预测性能' : '导出会话报告';
+  }
 }
 
 function canExportReport() {
@@ -1764,13 +1769,14 @@ function selectedCandidateForCard(card) {
 }
 
 function createPlanCard(plan) {
+  const design = MaterialDesign.isPlan(plan);
   const candidates = Array.isArray(plan.candidates) ? plan.candidates : [];
   const card = el('article', 'plan-card');
   if (plan.id !== undefined && plan.id !== null) card.dataset.planId = String(plan.id);
   planView(card).plan = {...plan, status: plan.status || 'pending'};
   planView(card).candidates = candidates;
   const head = el('div', 'plan-head');
-  head.append(el('strong', '', plan.source_run_id ? '下一步方案' : '候选工作流'));
+  head.append(el('strong', '', design ? '选择设计流程' : plan.source_run_id ? '下一步方案' : '候选工作流'));
   head.append(el('span', 'muted', '由智能体生成'));
   card.append(head);
   const catalogSize = Array.isArray(plan.catalog) ? plan.catalog.length : state.skills.length;
@@ -1778,6 +1784,10 @@ function createPlanCard(plan) {
     ? `已检索 ${catalogSize} 个智能体介绍，生成 ${candidates.length} 个候选方案。选择一个方案后点击下方按钮确认执行。`
     : '暂未生成候选方案，请重新规划或换一种表述。'));
 
+  if (design) {
+    card.classList.add('ds-plan');
+    card.querySelector('.plan-summary').textContent = '选择要执行的步骤组合。获得配方后，可在对话中对比成分、工艺与预测性能。';
+  }
   const recommendedIndex = recommendedCandidateIndex(candidates);
   const selectedIndex = recommendedIndex >= 0 ? recommendedIndex : 0;
   const list = el('div', 'plan-candidates');
@@ -1817,12 +1827,18 @@ function createPlanCard(plan) {
       wrap.append(note);
     }
     wrap.append(buildStepChips(candidate));
+    if (design && wrap.querySelector('.candidate-reason')) {
+      const info = el('details', 'ds-reason');
+      info.append(el('summary', '', '查看流程说明'), ...wrap.querySelectorAll('.candidate-reason'));
+      wrap.append(info);
+    }
     list.append(wrap);
   });
   if (candidates.length) card.append(list);
 
   const controls = el('div', 'plan-controls');
   const confirm = el('button', 'primary confirm-btn', '确认并执行所选方案');
+  if (design) confirm.textContent = '执行所选流程';
   confirm.type = 'button';
   confirm.disabled = !candidates.length;
   confirm.addEventListener('click', () => executePlanSelection(card, confirm));
@@ -1865,6 +1881,7 @@ function buildConfirmedPlanCard(plan, candidate) {
   } else {
     card.append(el('p', 'muted', '方案已确认执行。'));
   }
+  if (MaterialDesign.designSteps(candidate?.steps)) MaterialDesign.intro(card, '已确认流程 · ' + (candidate.name || '材料设计'));
   return card;
 }
 
@@ -1883,6 +1900,7 @@ function transformPlanConfirmed(card, plan, candidate) {
   if (candidate.reason) card.append(el('p', 'candidate-reason', candidate.reason));
   if (candidate.search_query) card.append(el('p', 'candidate-reason', `检索词：${candidate.search_query}`));
   card.append(buildStepChips(candidate));
+  if (MaterialDesign.designSteps(candidate.steps)) MaterialDesign.intro(card, '已确认流程 · ' + (candidate.name || '材料设计'));
 }
 
 function transformPlanDismissed(card, text) {
@@ -2105,7 +2123,8 @@ function renderPlanResult(data, sid, opts = {}) {
   const reply = data.reply || (hasWorkflow ? '已生成候选工作流，请选择一个方案确认执行。' : '已收到你的问题，但暂未生成可执行方案。');
   const turnId = opts.turnId || data.turn_id || undefined;
   if (hasWorkflow) {
-    appendMessage('assistant', reply, {allowRegenerate: false, pinnedBefore, turnId});
+    const intro = appendMessage('assistant', reply, {allowRegenerate: false, pinnedBefore, turnId});
+    if (MaterialDesign.isPlan(data)) MaterialDesign.intro(intro, '查看设计规划说明');
     const plan = {...data, status: 'pending', chosen: null, created: new Date().toISOString()};
     const card = createPlanCard(plan);
     const host = (turnId ? findTurnSection(turnId) : activeTurnSection()) || messagesBox();
@@ -2234,7 +2253,7 @@ function stageResultState(result) {
 function initRunShell(card) {
   const head = el('div', 'run-head');
   const headMain = el('div', 'run-head-main');
-  headMain.append(el('strong', '', '执行进度'));
+  headMain.append(el('strong', '', card.classList.contains('ds-workflow') ? '材料设计' : '执行进度'));
   const stateNode = el('span', 'run-state', '工作流执行中…');
   headMain.append(stateNode);
   head.append(headMain);
@@ -2461,6 +2480,10 @@ function updateStageRawResult(entry, event, status, title) {
 function syncRunDetailSummary(card) {
   const ui = viewOf(card).ui;
   if (!ui || !ui.detailSummary) return;
+  if (card.classList.contains('ds-workflow')) {
+    ui.detailSummary.textContent = card.classList.contains('completed') ? '运行报告 · 查看分析、证据与调用记录' : '查看执行细节';
+    return;
+  }
   const stageCount = viewOf(card).stageRows.size;
   ui.detailSummary.textContent = `执行细节${stageCount ? ` · ${stageCount} 步` : ''}`;
 }
@@ -2541,13 +2564,13 @@ function buildRunCard(run, sid) {
   viewOf(card).seenEvents = new Set();
   viewOf(card).terminal = false;
   viewOf(card).startedAt = (parseDate(run.created) || new Date()).getTime();
+  card.classList.toggle('ds-workflow', MaterialDesign.isRun(run));
   initRunShell(card);
   const events = Array.isArray(run.events) ? run.events : [];
   events.forEach((event, index) => processRunEvent(card, run, event, index));
   if (viewOf(card).ui) {
-    viewOf(card).ui.details.open = !['completed', 'cancelled'].includes(status);
-    const stageCount = viewOf(card).stageRows.size;
-    viewOf(card).ui.detailSummary.textContent = `执行细节${stageCount ? ` · ${stageCount} 步` : ''}`;
+    viewOf(card).ui.details.open = !card.classList.contains('ds-workflow') && !['completed', 'cancelled'].includes(status);
+    syncRunDetailSummary(card);
   }
   updateRunProgress(card);
   if (isSettledRunStatus(status)) {
@@ -2702,9 +2725,11 @@ function buildPerformanceSummary(result, opts = {}) {
 }
 
 function renderRunResult(card, run) {
-  const host = viewOf(card).ui && viewOf(card).ui.result;
+  const ui = viewOf(card).ui;
+  let host = ui?.result;
   if (!host) return;
   host.replaceChildren();
+  ui.details.querySelector('.ds-review')?.remove();
   const status = run.status || '';
   const errorMessage = run.error || viewOf(card).errorEvent || '';
   if (errorMessage && status !== 'completed') {
@@ -2719,6 +2744,25 @@ function renderRunResult(card, run) {
   }
   const result = run.result;
   if (result && typeof result === 'object') {
+    const sets = status === 'completed' ? MaterialDesign.groups(run) : [];
+    if (status === 'completed' && MaterialDesign.isRun(run)) {
+      card.classList.add('ds-workflow', sets.length ? 'ds-ready' : 'ds-empty');
+      if (sets.length) MaterialDesign.render(host, run, sets);
+      else MaterialDesign.missing(host, run);
+      host = el('div', 'ds-review');
+      ui.details.insertBefore(host, ui.timeline);
+      const download = el('button', 'ghost', '导出会话运行报告');
+      download.type = 'button';
+      download.addEventListener('click', () => exportReport('log'));
+      host.append(download);
+      if (result.conclusion) {
+        const copy = el('button', 'ghost', '复制运行评价');
+        copy.type = 'button';
+        copy.addEventListener('click', () => copyText(result.conclusion, '已复制运行评价'));
+        host.append(copy);
+      }
+      syncRunDetailSummary(card);
+    }
     if (result.conclusion) {
       const conclusion = el('div', 'run-conclusion markdown-body');
       conclusion.innerHTML = renderMarkdown(result.conclusion);
@@ -2749,10 +2793,11 @@ function renderRunResult(card, run) {
       section.append(list);
       host.append(section);
     }
-    let hasPerformance = false;
+    let hasPerformance = !!sets.length;
     const performanceGroups = new Map();
     for (const output of outputs) {
       if (!output || output.skill_id !== 'performance' || !output.result) continue;
+      if (sets.length && output.result.status === 'ok') continue;
       const signature = safeJson({status: output.result.status, data: output.result.data});
       const round = Number(output.round) || 1;
       let group = performanceGroups.get(signature);
@@ -2846,7 +2891,7 @@ function renderRunActions(card, run) {
       host.append(modelButton);
     }
   } else if (status === 'completed') {
-    if (run.result && run.result.conclusion) {
+    if (!card.classList.contains('ds-workflow') && run.result && run.result.conclusion) {
       const copyButton = el('button', 'ghost', '复制结论');
       copyButton.type = 'button';
       copyButton.addEventListener('click', () => copyText(run.result.conclusion, '已复制结论'));
@@ -2868,6 +2913,8 @@ function renderRunActions(card, run) {
 
 function finalizeRunCard(card, run, opts = {}) {
   if (viewOf(card).terminal) return;
+  const follow = !opts.restored && isNearBottom();
+  viewOf(card).run = run;
   viewOf(card).terminal = true;
   clearRunTimer(card);
   const status = run.status || 'failed';
@@ -2896,6 +2943,7 @@ function finalizeRunCard(card, run, opts = {}) {
     viewOf(card).ui.timer.textContent = durationMs ? `总用时 ${formatDurationMs(durationMs)}` : '已结束';
   }
   renderRunResult(card, run);
+  if (follow && card.classList.contains('ds-ready')) requestAnimationFrame(() => MaterialDesign.reveal(card));
   const sid = card.dataset.sessionId || run.session_id;
   const activity = state.activities.get(sid);
   if (activity && activity.runId === run.id) state.activities.delete(sid);
@@ -2929,7 +2977,8 @@ function finalizeRunCard(card, run, opts = {}) {
         renderPlanResult(nextPlan, sid);
       }
       const conclusion = run.result && run.result.conclusion;
-      announce(conclusion ? `执行完成：${String(conclusion).slice(0, 120)}` : '工作流执行完成');
+      if (card.classList.contains('ds-ready')) announce('方案已生成，可查看成分、工艺与预测性能');
+      else announce(conclusion ? `执行完成：${String(conclusion).slice(0, 120)}` : '工作流执行完成');
     } else if (status === 'cancelled') {
       announce('任务已停止');
     } else if (status === 'suspended') {
@@ -2954,6 +3003,7 @@ function finalizeRunCard(card, run, opts = {}) {
 }
 
 function reactivateRunCard(card, run, label) {
+  card.classList.remove('ds-ready', 'ds-empty');
   viewOf(card).terminal = false;
   viewOf(card).errorEvent = '';
   viewOf(card).doneEvent = false;
@@ -3364,7 +3414,8 @@ function renderTimelineItem(item, sid) {
       return card;
     }
     if (item.reply) {
-      appendMessage('assistant', item.reply, {time: item.created, turnId, quiet: true, allowRegenerate: false});
+      const intro = appendMessage('assistant', item.reply, {time: item.created, turnId, quiet: true, allowRegenerate: false});
+      if (MaterialDesign.isPlan(item)) MaterialDesign.intro(intro, '查看设计规划说明');
     }
     let card;
     if (status === 'confirmed') {
@@ -3462,6 +3513,9 @@ async function restoreSession(id) {
   }
   const box = messagesBox();
   if (!box || !box.childElementCount) renderWelcome();
+  else if (timeline.at(-1)?.type === 'run' && Array.from(box.querySelectorAll('.run-card')).at(-1)?.classList.contains('ds-ready')) {
+    MaterialDesign.reveal(Array.from(box.querySelectorAll('.run-card')).at(-1));
+  }
   else scrollToBottom();
   if (runningRun && runningCard) {
     const label = (viewOf(runningCard).ui && viewOf(runningCard).ui.progressLabel.textContent) || '执行中…';
@@ -4107,35 +4161,53 @@ function buildSessionReport() {
   return sessionReportMarkdown(state.sessionDetail || {title: $('#chat-title')?.textContent || '材料设计会话', timeline: state.timeline});
 }
 
-async function exportReport() {
-  if (state.sid) {
+async function exportReport(kind) {
+  const sid = state.sid;
+  const designs = kind !== 'log' && !!messagesBox()?.querySelector('.ds-ready');
+  let latest;
+  if (sid) {
     try {
-      const fresh = await api(`/api/sessions/${encodeURIComponent(state.sid)}`, undefined, {timeout: 15000});
-      if (fresh && state.sid === fresh.id) {
+      const fresh = await api(`/api/sessions/${encodeURIComponent(sid)}`, undefined, {timeout: 15000});
+      if (sid !== state.sid) return;
+      if (fresh && Array.isArray(fresh.timeline)) {
+        latest = fresh;
         state.sessionDetail = fresh;
-        state.timeline = Array.isArray(fresh.timeline) ? fresh.timeline : state.timeline;
+        state.timeline = fresh.timeline;
       }
     } catch (error) {
       // 离线时导出当前已加载的模型。
     }
+  }
+  if (sid !== state.sid) return;
+  const title = latest?.title || state.sessionDetail?.title || $('#chat-title')?.textContent;
+  if (designs) {
+    const visible = Array.from(messagesBox().querySelectorAll('.ds-ready'), card =>
+      ({...viewOf(card).run, type: 'run', kind: 'run'}));
+    const markdown = MaterialDesign.report(latest) || MaterialDesign.report({title, timeline: visible});
+    if (!markdown) return showToast('暂无可导出的配方');
+    downloadMarkdown(markdown, title, '全部方案');
+    return;
   }
   const markdown = buildSessionReport();
   if (!markdown.trim()) {
     showToast('暂无可导出的对话内容');
     return;
   }
-  const detail = state.sessionDetail || {};
-  const title = String(detail.title || '材料设计会话').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 60) || '材料设计会话';
+  downloadMarkdown(markdown, title, kind === 'log' ? '运行报告' : '报告');
+}
+
+function downloadMarkdown(markdown, name, suffix) {
+  const title = String(name || '材料设计会话').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 60) || '材料设计会话';
   const blob = new Blob([markdown], {type: 'text/markdown;charset=utf-8'});
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = `${title}-报告.md`;
+  link.download = `${title}-${suffix}.md`;
   document.body.append(link);
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-  showToast('已导出 Markdown 报告');
+  showToast('已导出' + suffix + '（Markdown）');
 }
 
 function bindEvents() {
