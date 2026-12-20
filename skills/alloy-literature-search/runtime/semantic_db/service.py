@@ -54,48 +54,46 @@ class SemanticKnowledgeBase:
             raise ValueError('top_k must be an integer between 1 and 100')
         vector = self.encoder.encode_query(query)
         mode = getattr(self,'retrieval_mode','dense')
-        with SemanticStore(self.db_path, read_only=True) as store:
-            documents = {d["paper_id"]: d for d in store.list_documents()}
-            if mode == 'dense':
+        if mode == 'dense':
+            with SemanticStore(self.db_path, read_only=True) as store:
+                documents = {d["paper_id"]: d for d in store.list_documents()}
                 hits = store.search(vector, self.encoder.metadata()["model_id"], top_k,
                                     paper_id, language=language)
                 retrieval = {'mode':'dense','score_type':'cosine'}
-            else:
-                from .candidates import CandidateIndex
-                if self._candidate_index is None:
-                    self._candidate_index = CandidateIndex(self.db_path)
-                if self._reranker is None:
-                    self._reranker = PassageReranker(self.reranker_dir)
-                candidates = self._candidate_index.retrieve(
-                    query, vector, self.encoder.metadata()['model_id'],
-                    top_k=max(100,top_k),paper_id=paper_id,language=language)
-                windows=[]
-                by_paper={}
-                for hit in candidates:
-                    pid=hit['paper_id']
-                    if pid not in by_paper:
-                        source=store.connection.execute('SELECT markdown_text FROM documents WHERE paper_id=?',(pid,)).fetchone()[0]
-                        by_paper[pid]=(store.get_chunks(pid),source)
-                    chunks,source=by_paper[pid]
-                    windows.append(evidence_window(hit,chunks,source,documents[pid],query,self._reranker))
-                # Several adjacent anchor chunks can expand to the same exact window.
-                unique={}
-                for window in windows:
-                    key=(window['paper_id'],window['start_char'],window['end_char'])
-                    if key not in unique or window['embedding_score']>unique[key]['embedding_score']:
-                        unique[key]=window
-                windows=list(unique.values())
-                scores=self._reranker.score(query,[w['reranker_text'] for w in windows])
-                for window,score in zip(windows,scores):
-                    window.update(score=float(score),rerank_score=float(score),score_type='reranker_logit')
-                    window.pop('reranker_text',None)
-                windows.sort(key=lambda h:(-h['rerank_score'],-h['embedding_score'],h['chunk_id']))
-                hits=select_distinct_windows(windows,top_k)
-                retrieval={'mode':'rerank','score_type':'reranker_logit',
-                           'candidate_count':len(candidates),'scored_windows':len(windows),
-                           'reranker':self._reranker.metadata(),
-                           'context':'adjacent original-source chunks within 512 pair tokens',
-                           'candidate_sources':sorted({s for h in candidates for s in h.get('recall_sources',[])})}
+        else:
+            from .candidates import CandidateIndex
+            if self._candidate_index is None:
+                self._candidate_index = CandidateIndex(self.db_path)
+            if self._reranker is None:
+                self._reranker = PassageReranker(self.reranker_dir)
+            candidates = self._candidate_index.retrieve(
+                query, vector, self.encoder.metadata()['model_id'],
+                top_k=max(100,top_k),paper_id=paper_id,language=language)
+            index = self._candidate_index
+            documents = index.documents
+            windows = [
+                evidence_window(hit, index.by_paper[hit['paper_id']], index.texts[hit['paper_id']],
+                                documents[hit['paper_id']], query, self._reranker)
+                for hit in candidates
+            ]
+            # Several adjacent anchor chunks can expand to the same exact window.
+            unique={}
+            for window in windows:
+                key=(window['paper_id'],window['start_char'],window['end_char'])
+                if key not in unique or window['embedding_score']>unique[key]['embedding_score']:
+                    unique[key]=window
+            windows=list(unique.values())
+            scores=self._reranker.score(query,[w['reranker_text'] for w in windows])
+            for window,score in zip(windows,scores):
+                window.update(score=float(score),rerank_score=float(score),score_type='reranker_logit')
+                window.pop('reranker_text',None)
+            windows.sort(key=lambda h:(-h['rerank_score'],-h['embedding_score'],h['chunk_id']))
+            hits=select_distinct_windows(windows,top_k)
+            retrieval={'mode':'rerank','score_type':'reranker_logit',
+                       'candidate_count':len(candidates),'scored_windows':len(windows),
+                       'reranker':self._reranker.metadata(),
+                       'context':'adjacent original-source chunks within 512 pair tokens',
+                       'candidate_sources':sorted({s for h in candidates for s in h.get('recall_sources',[])})}
         for hit in hits:
             document = documents[hit["paper_id"]]
             hit["authors"] = document.get("authors")

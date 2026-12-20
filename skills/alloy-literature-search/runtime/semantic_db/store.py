@@ -37,8 +37,20 @@ class SemanticStore:
                 raise ValueError("read_only requires an existing database file")
             # as_uri percent-encodes Unicode, spaces and URI delimiters in the
             # filename. mode=ro forbids writes and cannot create a missing DB.
-            uri = Path(self.path).resolve().as_uri() + "?mode=ro"
+            path = Path(self.path).resolve()
+            uri = path.as_uri() + "?mode=ro"
             self.connection = sqlite3.connect(uri, timeout=30, uri=True)
+            try:
+                self.connection.execute("PRAGMA schema_version").fetchone()
+            except sqlite3.OperationalError as exc:
+                self.connection.close()
+                bundled = Path(__file__).resolve().parents[1] / "data/alloy_literature.sqlite"
+                # The packaged snapshot can be read without shared-memory locks
+                # on volumes that reject WAL locking. Preserve live sidecars.
+                if (exc.sqlite_errorcode != sqlite3.SQLITE_PERM or path != bundled
+                        or any(Path(f"{path}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal"))):
+                    raise
+                self.connection = sqlite3.connect(uri + "&immutable=1", timeout=30, uri=True)
         else:
             if self.path != ":memory:":
                 Path(self.path).parent.mkdir(parents=True, exist_ok=True)

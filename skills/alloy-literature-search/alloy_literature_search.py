@@ -13,6 +13,7 @@ import sys
 
 SKILL_DIR = Path(__file__).resolve().parent
 SKILL_ID = 'alloy-literature-search'
+WORKER_TIMEOUT_SECONDS = 180
 LFS_POINTER_PREFIX = b'version https://git-lfs.github.com/spec/v1'
 REQUIRED_RUNTIME_FILES = (
     'semantic_db/skill_api.py',
@@ -135,14 +136,17 @@ def resolve_library() -> Path:
 def _python(root: Path) -> Path:
     configured=os.environ.get('ALLOY_LITERATURE_PYTHON') or _settings().get('python')
     if configured:
-        path=Path(configured).expanduser().resolve()
+        path=Path(configured).expanduser().absolute()
         if not path.is_file():
             raise FileNotFoundError('ALLOY_LITERATURE_PYTHON/python指定的解释器不存在')
         return path
-    for path in (root/'.venv/Scripts/python.exe',root/'.venv/bin/python'):
-        if path.is_file():
-            return path.resolve()
-    return Path(sys.executable).resolve()
+    relative = '.venv/Scripts/python.exe' if os.name == 'nt' else '.venv/bin/python'
+    path = root / relative
+    if os.name != 'nt' and not path.is_file():
+        # A shared checkout can keep its Windows environment alongside POSIX.
+        path = root / '.venv/posix/bin/python'
+    # Keep the virtualenv launcher path so Python can find its pyvenv.cfg.
+    return path if path.is_file() else Path(sys.executable)
 
 
 def error_result(exc: Exception) -> dict:
@@ -180,12 +184,10 @@ def search_alloy_literature(query: str, top_k: int = 5, language: str | None = N
         root=resolve_library()
         validate_runtime(root,payload['mode'])
         executable=_python(root)
-        if executable==Path(sys.executable).resolve():
-            return run_local(payload,root)
         env=dict(os.environ,ALLOY_LITERATURE_ROOT=str(root),PYTHONIOENCODING='utf-8')
         command=[str(executable),'-B','-X','utf8',str(SKILL_DIR/'scripts/search.py'),'--worker']
         result=subprocess.run(command,input=json.dumps(payload,ensure_ascii=False),
-                              text=True,encoding='utf-8',capture_output=True,timeout=180,env=env)
+                              text=True,encoding='utf-8',capture_output=True,timeout=WORKER_TIMEOUT_SECONDS,env=env)
         try:
             output=json.loads(result.stdout)
         except json.JSONDecodeError as exc:
@@ -195,6 +197,8 @@ def search_alloy_literature(query: str, top_k: int = 5, language: str | None = N
         if result.returncode and output.get('status')!='error':
             raise RuntimeError('检索进程异常退出')
         return output
+    except subprocess.TimeoutExpired:
+        return error_result(TimeoutError(f'语义检索超过 {WORKER_TIMEOUT_SECONDS} 秒，已停止检索进程'))
     except (ValueError,FileNotFoundError,RuntimeError,ImportError,OSError,subprocess.SubprocessError) as exc:
         return error_result(exc)
 
