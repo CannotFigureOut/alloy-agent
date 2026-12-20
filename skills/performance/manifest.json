@@ -1,8 +1,8 @@
 {
   "id": "performance",
   "name": "铝合金性能预测",
-  "description": "给定确定的铝合金成分和工艺，离线预测抗拉、屈服强度与伸长率，可按目标比较余量。仅成分粗筛需显式指定。无完整配方时请求补充。",
-  "version": "0.22.1",
+  "description": "为确定的成分与工艺预测抗拉、屈服强度与伸长率。用户按性能目标索要候选、配方或工艺时，读取消息或表单中的目标，对 6xxx 挤压或板材人工时效做多目标粒子群搜索，返回帕累托成分与工艺候选。",
+  "version": "0.23.0",
   "stage": 4,
   "status": "ready",
   "transport": "python",
@@ -49,12 +49,22 @@
       "mode": {
         "enum": [
           "full",
-          "chem"
+          "chem",
+          "inverse"
         ],
-        "description": "默认 full。chem 为仅成分粗筛。"
+        "description": "full 为正向预测，chem 为仅成分粗筛，inverse 为目标驱动的逆向设计。"
+      },
+      "inverse": {
+        "type": "object",
+        "description": "可选的路线、变量边界及采样设置。"
       }
     },
     "additionalProperties": false,
+    "if": {
+      "required": ["mode"],
+      "properties": {"mode": {"const": "inverse"}}
+    },
+    "then": {"not": {"required": ["input"]}},
     "anyOf": [
       {
         "required": [
@@ -69,6 +79,17 @@
         "required": [
           "input"
         ]
+      },
+      {
+        "required": [
+          "mode",
+          "goals"
+        ],
+        "properties": {
+          "mode": {
+            "const": "inverse"
+          }
+        }
       }
     ]
   },

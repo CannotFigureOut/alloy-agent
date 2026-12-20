@@ -151,3 +151,63 @@ def test_demo_workflow_summary(tmp_path, message, status):
     assert result["outputs"][0]["result"]["status"] == status
     assert ("345.75 MPa" if status == "ok" else "请提供") in result["conclusion"]
     assert "尚未实现" not in result["conclusion"]
+
+
+def test_inverse_workflow_returns_nondominated_reproducible_candidates(tmp_path):
+    from itertools import permutations
+    from skills.performance.inverse import dominates, OBJECTIVES
+    from skills.performance.predict import predict
+
+    store = Store(tmp_path / "inverse.db")
+    sid = store.session("逆向设计")
+    request = {
+        "session_id": sid, "message": (
+            '逆向设计 6xxx 挤压 抗拉强度 > 320 MPa 屈服强度 > 280 MPa 伸长率 > 12% '
+            '{"inverse":{"bounds":{"fe":[0.04,0.2],"age":[140,175]},"candidate_count":4}}'
+        ),
+        "steps": ["performance"], "rounds": 1,
+    }
+    rid = store.create_run(sid, request)
+    asyncio.run(run_workflow(store, Registry(), rid, request, "demo"))
+    run = store.run(rid)
+    assert run["status"] == "completed"
+    result = run["result"]["outputs"][0]["result"]
+    assert result["status"] == "ok", result["warnings"]
+    data = result["data"]
+    assert data["targets"] == {"UTS": 320, "YS": 280, "EL": 12}
+    assert 1 <= len(data["candidates"]) <= 4
+    assert data["pareto_size"] >= len(data["candidates"])
+    assert "帕累托候选" in run["result"]["conclusion"]
+    scores = []
+    for candidate in data["candidates"]:
+        row = candidate["input"]
+        assert 0.04 <= row["fe"] <= 0.2
+        assert 140 <= row["age"] <= 175
+        assert candidate["pred"] == predict(row)["pred"]
+        assert candidate["meets_targets"] == all(candidate["pred"][key] > value
+                                                 for key, value in data["targets"].items())
+        scores.append(tuple(candidate["pred"][key] for key in OBJECTIVES))
+    assert not any(dominates(left, right) for left, right in permutations(scores, 2))
+
+
+def test_candidate_request_uses_targets_from_message():
+    from skills.performance.engine import inverse_request
+
+    targets = "防撞梁，屈服强度 > 180 MPa，抗拉强度 > 320 MPa，伸长率 > 12%"
+    assert inverse_request({"goals": {}, "message": targets + "，给我满足这些指标的候选"}) == (
+        {"yield_strength": 180, "tensile": 320, "elongation": 12},
+        {"profile": "6xxx-extrusion"},
+    )
+    assert inverse_request({"goals": {}, "message": targets}) is None
+    assert inverse_request({"message": "预测这组成分 Mg=0.8 Si=0.9"}) is None
+
+
+def test_inverse_rejects_missing_targets_and_unsupported_constraints():
+    assert execute(mode="inverse", goals={})["status"] == "needs_input"
+    result = execute(mode="inverse", goals={"tensile": 320},
+                     inverse={"bounds": {"fe": [0.04, 1]}})
+    assert result["status"] == "needs_input"
+    assert "训练范围" in result["warnings"][0]
+    result = execute(scenario="", goals={}, round=1, previous=[],
+                     message="逆向设计高压压铸铝合金 抗拉 > 320 MPa")
+    assert result["status"] == "needs_input"

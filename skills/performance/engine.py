@@ -3,13 +3,18 @@ import asyncio
 import json
 import math
 import re
+import threading
 import unicodedata
 
 from .features import ELEMENTS
+from .inverse import TARGETS, optimize
 from .predict import predict
 
-TARGETS = {"tensile": "UTS", "yield_strength": "YS", "elongation": "EL"}
 HELP = "请提供一组确定的成分与工艺，例如“预测 6xxx 挤压 人工时效 Mg=0.8 Si=0.9 " "时效温度=175℃ 时效时长=8h”。无工艺时可写“仅成分 Mg=0.8 Si=0.9”。"
+VERIFICATION_STEPS = [
+    "核对模型适用范围、成分单位与热处理条件",
+    "以同工艺、同标距拉伸试验复核三项预测",
+]
 LABELS = {
     "固溶温度": "ss",
     "固溶时间": "ssmin",
@@ -137,12 +142,93 @@ def evaluate(payload):
     if "EL" in comparison and abs(comparison["EL"]["margin"]) <= output["support"]["el_mae_pp"]:
         warnings.append("伸长率与目标的差距未超过参考平均绝对误差，需复测。")
     output.update(input=inputs, input_source=source, comparison=comparison)
+    summary = (
+        f"抗拉强度 {pred['UTS']:.2f} MPa，屈服强度 {pred['YS']:.2f} MPa，"
+        f"伸长率 {pred['EL']:.2f}%。模型预测，未经实验验证。"
+    )
+    output.update(summary=" ".join([summary, *warnings]), next_steps=VERIFICATION_STEPS.copy())
     return dict(status="ok", skill_id="performance", data=output, evidence=evidence, warnings=warnings)
 
 
+INVERSE_INTENT = re.compile(r"逆向|帕累托|粒子群|MOPSO|推荐.{0,10}(?:成分|配方|工艺)|(?:成分|配方).{0,10}推荐", re.I)
+CANDIDATE_INTENT = re.compile(
+    r"(?:给出|给我|提供|推荐|生成|设计|寻找|找出|筛选)[^。；;！？\n]{0,32}"
+    r"(?:候选|成分|配方|工艺)"
+)
+FORWARD_INTENT = re.compile(r"预测|评估|校核|验证|仅成分")
+TARGET_LABELS = {
+    "tensile": r"抗拉(?:强度)?|UTS",
+    "yield_strength": r"屈服(?:强度)?|YS",
+    "elongation": r"伸长率|延伸率|EL",
+}
+
+
+def inverse_request(payload):
+    message = unicodedata.normalize("NFKC", payload.get("message", ""))
+    if "input" in payload or payload.get("mode") in ("full", "chem"):
+        return None
+    explicit = payload.get("mode") == "inverse" or "inverse" in payload
+    json_start = message.find("{")
+    text = message[:json_start] if json_start >= 0 else message
+    intent = INVERSE_INTENT.search(text) or (
+        CANDIDATE_INTENT.search(text) and not FORWARD_INTENT.search(text)
+    )
+    body = {}
+    if json_start >= 0 and (explicit or intent or re.search(r'"mode"\s*:\s*"inverse"', message)):
+        body = json.loads(message[json_start:], object_pairs_hook=unique_object)
+        if not isinstance(body, dict) or set(body) - {"mode", "goals", "inverse"} or body.get("mode", "inverse") != "inverse":
+            raise ValueError("逆向设计 JSON 仅接受 mode、goals 和 inverse。")
+    elif not (explicit or intent):
+        return None
+
+    goals = dict(payload.get("goals") or {})
+    supplied = body.get("goals", {})
+    options = body.get("inverse", payload.get("inverse", {}))
+    if not isinstance(supplied, dict) or not isinstance(options, dict):
+        raise ValueError("goals 和 inverse 必须是对象。")
+    if re.search(r"压铸|铸造|锻造|增材|焊接|自然时效|铸态|(?<!\d)[1-57-9]xxx\b|Al[- ]Si", text, re.I):
+        raise ValueError("逆向设计目前支持 6xxx 挤压或板材人工时效。")
+    if re.search(r"\b(?:Mg|Si|Cu|Mn|Fe|Cr|Zn|Ti)\s*[=<>≤≥]|固溶(?:温度|时长|时间)|时效(?:温度|时长|时间)", text, re.I):
+        raise ValueError("成分或工艺限制请通过 inverse.bounds 的 JSON 区间明确指定。")
+    profile = "6xxx-sheet" if re.search(r"板材|薄板|轧制", text) else "6xxx-extrusion"
+    if re.search(r"板材|薄板|轧制", text) and "挤压" in text:
+        raise ValueError("请指定一条逆向设计路线：6xxx 挤压或 6xxx 板材。")
+    if "挤压" in text or profile == "6xxx-sheet":
+        if options.get("profile", profile) != profile:
+            raise ValueError("文本和 JSON 指定的路线不一致。")
+    goals.update(supplied)
+    for key, label in TARGET_LABELS.items():
+        matches = re.findall(rf"(?:{label})\s*(?:目标|要求)?\s*(?:>=|≥|>|至少|不低于|大于|超过|为|=|:)?\s*(\d+(?:\.\d+)?)", text, re.I)
+        thresholds = set(map(float, matches))
+        if len(thresholds) > 1 or thresholds and key in supplied and supplied[key] != next(iter(thresholds)):
+            raise ValueError("同一项性能目标存在多个阈值，请指定一个明确的下限。")
+        if thresholds:
+            goals[key] = thresholds.pop()
+    return goals, {"profile": profile, **options}
+
+
 async def handle(payload):
+    stopped = threading.Event()
     try:
-        return await asyncio.to_thread(evaluate, payload)
+        request = inverse_request(payload)
+        if request is None:
+            return await asyncio.to_thread(evaluate, payload)
+        result = await asyncio.to_thread(optimize, *request, stopped)
+        data = result["data"]
+        candidates = data["candidates"]
+        met = sum(candidate["meets_targets"] for candidate in candidates)
+        labels = {"UTS": "抗拉强度", "YS": "屈服强度", "EL": "伸长率"}
+        targets = "、".join(f"{labels[key]} > {value:g}{data['units'][key]}"
+                           for key, value in data["targets"].items())
+        data["summary"] = (
+            f"逆向设计返回 {len(candidates)} 个帕累托候选，"
+            f"其中 {met} 个候选的预测值同时达到设定条件（{targets}）。结果未经实验验证。"
+        )
+        data["next_steps"] = VERIFICATION_STEPS.copy()
+        return result
+    except asyncio.CancelledError:
+        stopped.set()
+        raise
     except json.JSONDecodeError:
         warning = "请在消息末尾提供单个有效 JSON 对象。"
     except (OverflowError, RecursionError):
