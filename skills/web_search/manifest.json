@@ -1,0 +1,105 @@
+{
+  "id": "web-search",
+  "name": "联网搜索",
+  "description": "通过 DeepSeek 官方 Search API 检索公开网页，补充最新资料与来源核实，返回标题、摘要和链接。使用 DeepSeek API 密钥。",
+  "version": "1.1.0",
+  "stage": 1,
+  "status": "ready",
+  "transport": "python",
+  "entrypoint": "skills.web_search.search:handle",
+  "instructions": "SKILL.md",
+  "confirmed_inputs": ["query"],
+  "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "query": {
+        "type": "string",
+        "minLength": 1
+      },
+      "message": {
+        "type": "string",
+        "minLength": 1
+      },
+      "top_k": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20
+      },
+      "scenario": {
+        "type": "string"
+      },
+      "goals": {
+        "type": "object"
+      },
+      "round": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "previous": {
+        "type": "array"
+      }
+    },
+    "anyOf": [
+      {
+        "required": [
+          "query"
+        ]
+      },
+      {
+        "required": [
+          "message"
+        ]
+      }
+    ]
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "status",
+      "skill_id",
+      "data",
+      "evidence",
+      "warnings"
+    ],
+    "properties": {
+      "status": {
+        "enum": ["ok", "needs_input"]
+      },
+      "skill_id": {
+        "const": "web-search"
+      },
+      "data": {
+        "type": "object"
+      },
+      "evidence": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "title",
+            "url",
+            "snippet"
+          ],
+          "properties": {
+            "title": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "snippet": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "warnings": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}
