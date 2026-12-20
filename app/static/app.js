@@ -4,7 +4,9 @@ const STORAGE_KEY = 'alloy-session';
 const DRAFT_PREFIX = 'alloy-draft:';
 const PINNED_KEY = 'alloy-pinned-sessions';
 const STAGE_LABELS = {1: '需求与检索', 2: '成分设计', 3: '组织与相', 4: '性能评估', 5: '制备工艺', 6: '多目标决策'};
-const STATUS_LABELS = {ready: '已就绪', planned: '待实现'};
+const STATUS_LABELS = {ready: '已就绪', planned: '即将支持'};
+const RESULT_STATUS_LABELS = {ok: '成功', needs_input: '需要补充输入', not_implemented: '即将支持', skipped: '已跳过', error: '失败', failed: '失败'};
+const RUN_STATUS_LABELS = {completed: '已完成', failed: '失败', cancelled: '已取消', suspended: '已挂起', running: '执行中'};
 const DEFAULT_GOALS = {tensile: 320, yield_strength: 180, elongation: 12};
 const MAX_PROMPT = 6000;
 
@@ -49,7 +51,6 @@ const state = {
   sid: null,
   sessionDetail: null,
   timeline: [],
-  hasTimeline: false,
   restoreSeq: 0,
   sessions: [],
   sessionSearch: '',
@@ -65,7 +66,16 @@ const state = {
   composing: false,
   config: null,
   toastTimer: null,
-  modelBusy: false
+  modelBusy: false,
+  modelTrigger: null,
+  modelHasKey: false,
+  submitting: false,
+  submittingSid: null,
+  submittingController: null,
+  planGroupSeq: 0,
+  restoring: false,
+  activeTurnId: null,
+  turnSeq: 0
 };
 
 function el(tag, className = '', text = '') {
@@ -73,6 +83,36 @@ function el(tag, className = '', text = '') {
   if (className) node.className = className;
   if (text !== undefined && text !== null && text !== '') node.textContent = text;
   return node;
+}
+
+const MESSAGE_TEXT = new WeakMap();
+const PLAN_VIEWS = new WeakMap();
+const RUN_VIEWS = new WeakMap();
+
+function planView(card) {
+  let view = PLAN_VIEWS.get(card);
+  if (!view) {
+    view = {plan: null, candidates: [], selectedKey: ''};
+    PLAN_VIEWS.set(card, view);
+  }
+  return view;
+}
+
+function viewOf(card) {
+  let view = RUN_VIEWS.get(card);
+  if (!view) {
+    view = {
+      run: null, ui: null, stageRows: new Map(), seenEvents: new Set(),
+      terminal: false, startedAt: Date.now(), summarizing: false,
+      errorEvent: '', doneEvent: false, timerId: null
+    };
+    RUN_VIEWS.set(card, view);
+  }
+  return view;
+}
+
+function resultStatusText(status) {
+  return RESULT_STATUS_LABELS[status] || status || '成功';
 }
 
 function escapeHtml(value) {
@@ -564,9 +604,9 @@ function afterContentChange(pinnedBefore, force = false) {
 }
 
 function clearRunTimer(card) {
-  if (card && card._timerId) {
-    clearInterval(card._timerId);
-    card._timerId = null;
+  if (card && viewOf(card).timerId) {
+    clearInterval(viewOf(card).timerId);
+    viewOf(card).timerId = null;
   }
 }
 
@@ -574,9 +614,148 @@ function clearMessagesDom() {
   const box = messagesBox();
   if (!box) return;
   $$('.run-card', box).forEach(card => clearRunTimer(card));
+  $$('.message.pending', box).forEach(node => stopPendingClock(node));
   box.replaceChildren();
+  state.activeTurnId = null;
   const button = $('#new-messages');
   if (button) button.hidden = true;
+}
+
+function findTurnSection(turnId) {
+  const box = messagesBox();
+  if (!box || !turnId) return null;
+  return Array.from(box.querySelectorAll('.turn')).find(node => node.dataset.turnId === String(turnId)) || null;
+}
+
+function ensureTurn(turnId) {
+  const box = messagesBox();
+  if (!box) return null;
+  let id = turnId ? String(turnId) : '';
+  if (!id) {
+    state.turnSeq += 1;
+    id = `local-${Date.now()}-${state.turnSeq}`;
+  }
+  const existing = findTurnSection(id);
+  if (existing) return existing;
+  const section = el('section', 'turn');
+  section.dataset.turnId = id;
+  box.append(section);
+  return section;
+}
+
+function beginTurn(turnId) {
+  const section = ensureTurn(turnId);
+  if (section) state.activeTurnId = section.dataset.turnId;
+  return section;
+}
+
+function activeTurnSection() {
+  return state.activeTurnId ? findTurnSection(state.activeTurnId) : null;
+}
+
+function adoptTurn(turnNode, turnId) {
+  if (!turnId) return turnNode && turnNode.isConnected ? turnNode.dataset.turnId : state.activeTurnId;
+  const id = String(turnId);
+  if (!turnNode || !turnNode.isConnected) return id;
+  if (turnNode.dataset.turnId === id) {
+    state.activeTurnId = id;
+    return id;
+  }
+  const existing = findTurnSection(id);
+  if (existing && existing !== turnNode) {
+    while (turnNode.firstChild) existing.append(turnNode.firstChild);
+    turnNode.remove();
+  } else {
+    turnNode.dataset.turnId = id;
+  }
+  state.activeTurnId = id;
+  return id;
+}
+
+function turnHost(opts = {}, role = '') {
+  const turnId = opts.turnId !== undefined && opts.turnId !== null ? opts.turnId : null;
+  if (turnId) return ensureTurn(turnId);
+  if (role === 'user') return beginTurn();
+  return activeTurnSection() || messagesBox();
+}
+
+function plainPreview(markdown) {
+  return String(markdown || '')
+    .replace(/```[\s\S]*?```/g, ' [代码] ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^\s*[-*+]\s+/gm, '')
+    .replace(/^\s*\d+\.\s+/gm, '')
+    .replace(/[ *_~>|]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 160);
+}
+
+const PENDING_STATES = new WeakMap();
+
+function stopPendingClock(article) {
+  const info = PENDING_STATES.get(article);
+  if (!info) return;
+  if (info.timerId) clearInterval(info.timerId);
+  if (info.stageTimerId) clearInterval(info.stageTimerId);
+  info.timerId = null;
+  info.stageTimerId = null;
+}
+
+function startPendingStages(article, labels) {
+  const info = PENDING_STATES.get(article);
+  if (!info || !Array.isArray(labels) || labels.length < 2) return;
+  let index = 0;
+  info.stageTimerId = setInterval(() => {
+    if (!article.isConnected) {
+      stopPendingClock(article);
+      return;
+    }
+    index = Math.min(index + 1, labels.length - 1);
+    updatePendingStage(article, labels[index]);
+  }, 2600);
+}
+
+function dismissPending(article) {
+  if (!article) return;
+  stopPendingClock(article);
+  if (article.isConnected) article.remove();
+}
+
+function updatePendingStage(article, label) {
+  const info = PENDING_STATES.get(article);
+  if (!info) return;
+  info.label = label;
+  renderPendingInfo(article);
+}
+
+function renderPendingInfo(article) {
+  const info = PENDING_STATES.get(article);
+  if (!info) return;
+  const labelNode = article.querySelector('.pending-label');
+  if (labelNode) labelNode.textContent = info.label;
+  const elapsedNode = article.querySelector('.pending-elapsed');
+  if (elapsedNode) {
+    const seconds = Math.floor((Date.now() - info.startedAt) / 1000);
+    elapsedNode.hidden = seconds < 5;
+    elapsedNode.textContent = seconds >= 5 ? `已用 ${seconds} 秒` : '';
+  }
+}
+
+function startPendingClock(article) {
+  const info = PENDING_STATES.get(article);
+  if (!info) return;
+  stopPendingClock(article);
+  info.timerId = setInterval(() => {
+    if (!article.isConnected) {
+      stopPendingClock(article);
+      return;
+    }
+    renderPendingInfo(article);
+  }, 1000);
 }
 
 function removeWelcome() {
@@ -616,20 +795,25 @@ function appendMessage(role, content, opts = {}) {
   if (!box) return null;
   removeWelcome();
   const pinnedBefore = opts.pinnedBefore !== undefined ? opts.pinnedBefore : isNearBottom();
-  const article = el('article', `message ${role}`);
+  const host = turnHost(opts, role);
+  if (!host) return null;
+  const article = el('article', `message ${role} message--${role}`);
   article.setAttribute('role', role === 'error' ? 'alert' : 'group');
-  article._rawText = content;
+  MESSAGE_TEXT.set(article, content);
   const roleLabels = {user: '你', assistant: '智能体', error: '系统', notice: '提示'};
   const head = el('div', 'message-head');
   head.append(el('span', 'message-role', roleLabels[role] || role));
-  if (opts.time) head.append(el('span', 'message-time', formatDateTime(opts.time)));
+  const stamp = opts.time || new Date().toISOString();
+  const timeNode = el('time', 'message-time', formatDateTime(stamp));
+  timeNode.dateTime = stamp;
+  head.append(timeNode);
   article.append(head);
 
   if (role === 'assistant' && opts.markdown !== false) {
-    if (String(content).length > 1200) {
+    if (String(content).length > 1600) {
       const details = el('details', 'long-answer');
       const summary = el('summary', '', `展开完整回复（约 ${String(content).length} 字）`);
-      const preview = el('p', 'long-preview', String(content).slice(0, 180).replace(/\s+/g, ' ') + '…');
+      const preview = el('p', 'long-preview', `${plainPreview(content)}…`);
       const body = el('div', 'markdown-body');
       body.innerHTML = renderMarkdown(content);
       details.append(summary, preview, body);
@@ -676,19 +860,41 @@ function appendMessage(role, content, opts = {}) {
     article.append(actions);
   }
 
-  box.append(article);
-  afterContentChange(pinnedBefore, !!opts.forceScroll);
+  host.append(article);
+  if (!opts.quiet) afterContentChange(pinnedBefore, !!opts.forceScroll);
   return article;
 }
 
-function appendPendingAssistant(label = '正在理解任务…') {
+function appendCancelledTurn(article, content) {
+  const host = activeTurnSection() || messagesBox();
+  if (!host) return null;
+  const chip = el('p', 'turn-status cancelled', '已取消生成，可编辑问题后重新发送。');
+  chip.setAttribute('role', 'status');
+  const edit = el('button', 'message-action', '编辑问题');
+  edit.type = 'button';
+  edit.addEventListener('click', () => {
+    const prompt = $('#prompt');
+    if (!prompt || prompt.disabled) return;
+    if (!prompt.value.trim()) prompt.value = String(content || '');
+    updatePromptMeta();
+    prompt.focus();
+    prompt.setSelectionRange(prompt.value.length, prompt.value.length);
+  });
+  chip.append(edit);
+  host.append(chip);
+  return chip;
+}
+
+function appendPendingAssistant(label = '正在理解任务…', opts = {}) {
   const box = messagesBox();
   if (!box) return null;
   removeWelcome();
   const pinnedBefore = isNearBottom();
-  const article = el('article', 'message assistant pending');
+  const host = turnHost(opts, 'assistant') || box;
+  const article = el('article', 'message assistant message--pending pending');
   article.setAttribute('role', 'status');
   article.setAttribute('aria-live', 'polite');
+  article.setAttribute('aria-busy', 'true');
   const head = el('div', 'message-head');
   head.append(el('span', 'message-role', '智能体'));
   const body = el('div', 'pending-body');
@@ -696,9 +902,19 @@ function appendPendingAssistant(label = '正在理解任务…') {
   const dots = el('span', 'pending-dots');
   dots.setAttribute('aria-hidden', 'true');
   dots.append(el('i'), el('i'), el('i'));
-  body.append(dots);
+  const elapsed = el('span', 'pending-elapsed');
+  elapsed.hidden = true;
+  body.append(dots, elapsed);
+  if (opts.cancel !== false) {
+    const cancel = el('button', 'message-action pending-cancel', '取消');
+    cancel.type = 'button';
+    cancel.addEventListener('click', () => stopCurrentActivity());
+    body.append(cancel);
+  }
   article.append(head, body);
-  box.append(article);
+  PENDING_STATES.set(article, {label, startedAt: Date.now(), timerId: null});
+  host.append(article);
+  startPendingClock(article);
   afterContentChange(pinnedBefore, false);
   return article;
 }
@@ -713,19 +929,35 @@ function appendErrorMessage(message, opts = {}) {
   if (!box) return null;
   removeWelcome();
   const pinnedBefore = isNearBottom();
-  const article = el('article', 'message error');
+  const host = turnHost(opts, 'error') || box;
+  const article = el('article', 'message error message--error');
   article.setAttribute('role', 'alert');
   const head = el('div', 'message-head');
-  head.append(el('span', 'message-role', '系统'));
+  const icon = el('span', 'message-icon', '!');
+  icon.setAttribute('aria-hidden', 'true');
+  head.append(icon, el('span', 'message-role', opts.title || '请求未完成'));
+  const stamp = opts.time || new Date().toISOString();
+  const timeNode = el('time', 'message-time', formatDateTime(stamp));
+  timeNode.dateTime = stamp;
+  head.append(timeNode);
   const body = el('div', 'message-text', message);
   article.append(head, body);
   const actions = el('div', 'message-actions');
   if (typeof opts.retry === 'function') {
     const retryButton = el('button', 'message-action', '重试');
     retryButton.type = 'button';
-    retryButton.addEventListener('click', () => {
+    retryButton.addEventListener('click', async () => {
+      if (retryButton.disabled) return;
       retryButton.disabled = true;
-      opts.retry();
+      retryButton.setAttribute('aria-busy', 'true');
+      retryButton.textContent = '正在重试…';
+      try {
+        await opts.retry();
+      } catch {
+        retryButton.disabled = false;
+        retryButton.removeAttribute('aria-busy');
+        retryButton.textContent = '重试';
+      }
     });
     actions.append(retryButton);
   }
@@ -734,10 +966,14 @@ function appendErrorMessage(message, opts = {}) {
     editButton.type = 'button';
     editButton.addEventListener('click', () => {
       const prompt = $('#prompt');
-      if (prompt && !prompt.disabled) {
-        prompt.focus();
-        prompt.setSelectionRange(prompt.value.length, prompt.value.length);
+      if (!prompt || prompt.disabled) return;
+      if (opts.editText) {
+        prompt.value = String(opts.editText);
+        updatePromptMeta();
+        saveCurrentDraft();
       }
+      prompt.focus();
+      prompt.setSelectionRange(prompt.value.length, prompt.value.length);
     });
     actions.append(editButton);
   }
@@ -748,7 +984,7 @@ function appendErrorMessage(message, opts = {}) {
     actions.append(modelButton);
   }
   if (actions.childElementCount) article.append(actions);
-  box.append(article);
+  host.append(article);
   afterContentChange(pinnedBefore, !!opts.forceScroll);
   return article;
 }
@@ -941,9 +1177,10 @@ function updateChatHeader() {
 }
 
 function canExportReport() {
+  if (!state.sid) return false;
+  if (state.timeline.length) return true;
   const box = messagesBox();
-  if (!box) return false;
-  return !!state.sid && !!box.querySelector('.message.user, .message.assistant, .plan-card, .run-card');
+  return !!box && !!box.querySelector('.message.user, .message.assistant, .plan-card, .run-card');
 }
 
 function renderSessions() {
@@ -955,6 +1192,12 @@ function renderSessions() {
     list.append(el('p', 'session-empty', state.sessionSearch.trim() ? '没有匹配的会话。' : '暂无历史会话，发送第一个问题即可自动创建。'));
     return;
   }
+  const titleCounts = new Map();
+  for (const session of sessions) {
+    const base = String(session.title || '材料设计会话');
+    titleCounts.set(base, (titleCounts.get(base) || 0) + 1);
+  }
+  const titleSeen = new Map();
   for (const session of sessions) {
     const item = el('div', `session-item${session.id === state.sid ? ' active' : ''}`);
     item.dataset.sessionId = session.id;
@@ -963,7 +1206,16 @@ function renderSessions() {
     main.type = 'button';
     main.dataset.action = 'select';
     const titleRow = el('span', 'session-title-row');
-    titleRow.append(el('span', 'session-title', session.title || '材料设计会话'));
+    const baseTitle = String(session.title || '材料设计会话');
+    let displayTitle = baseTitle;
+    if ((titleCounts.get(baseTitle) || 0) > 1) {
+      const seen = (titleSeen.get(baseTitle) || 0) + 1;
+      titleSeen.set(baseTitle, seen);
+      displayTitle = `${baseTitle}（${seen}）`;
+    }
+    const titleNode = el('span', 'session-title', displayTitle);
+    titleNode.title = baseTitle;
+    titleRow.append(titleNode);
     if (state.pinned.has(session.id)) titleRow.append(el('span', 'session-pin', '置顶'));
     const meta = el('span', 'session-meta');
     meta.append(el('span', 'session-time', formatRelativeTime(session.created)));
@@ -1022,8 +1274,7 @@ function resetToEmptySession() {
   storeSid(null);
   state.sessionDetail = null;
   state.timeline = [];
-  state.hasTimeline = false;
-  clearBanner('restore');
+    clearBanner('restore');
   clearBanner('running');
   clearBanner('suspended');
   clearMessagesDom();
@@ -1071,6 +1322,17 @@ function closeSkillsDrawerOnMobile(returnFocus = false) {
     toggle.setAttribute('aria-expanded', 'false');
     if (returnFocus) toggle.focus();
   }
+  syncSkillsBackdrop();
+}
+
+function syncSkillsBackdrop() {
+  const panel = $('#skills-panel');
+  const backdrop = $('#skills-backdrop');
+  const toggle = $('#toggle-skills');
+  if (!panel || !backdrop) return;
+  const open = isMobileLayout() && !panel.classList.contains('collapsed');
+  backdrop.hidden = !open;
+  if (toggle) toggle.setAttribute('aria-expanded', panel.classList.contains('collapsed') ? 'false' : 'true');
 }
 
 function startRenameSession(item, session) {
@@ -1398,10 +1660,10 @@ function candidateWarnings(candidate) {
   const unknown = steps.filter(id => !skillById(id));
   const warnings = [];
   if (planned.length) {
-    warnings.push(`包含待实现能力（${planned.map(id => `「${skillName(id)}」`).join('、')}）：执行后会返回占位说明，不会产生真实预测或实验结论。`);
+    warnings.push(`包含即将支持的能力（${planned.map(id => `「${skillName(id)}」`).join('、')}）：执行后会返回占位说明，不会产生真实预测或实验结论。`);
   }
   if (unknown.length) {
-    warnings.push(`包含未注册 Skill：${unknown.join('、')}。`);
+    warnings.push(`包含未注册的能力：${unknown.join('、')}。`);
   }
   return warnings;
 }
@@ -1425,7 +1687,7 @@ function recommendedCandidateIndex(candidates) {
 function recommendReason(candidate) {
   const planned = candidatePlannedSteps(candidate).length;
   const rounds = Number(candidate?.rounds) || 1;
-  const readiness = planned === 0 ? '全部步骤已就绪' : `含 ${planned} 项待实现能力`;
+  const readiness = planned === 0 ? '全部步骤已就绪' : `含 ${planned} 项即将支持的能力`;
   return `推荐：${readiness} · ${rounds} 轮`;
 }
 
@@ -1447,9 +1709,9 @@ function buildStepChips(candidate) {
     const chip = el('button', `skill-chip ${ready ? 'ready' : 'planned'}`);
     chip.type = 'button';
     chip.dataset.skillId = skillId;
-    chip.title = `${skillId} · ${skill ? statusText(skill.status) : '未注册'}`;
+    chip.title = skill ? `${skill.name || skillId} · ${statusText(skill.status)}` : `未注册能力 · ${skillId}`;
     chip.append(el('span', 'chip-label', skillName(skillId)));
-    chip.append(el('span', 'chip-state', ready ? '已就绪' : (skill ? '待实现' : '未注册')));
+    chip.append(el('span', 'chip-state', ready ? '已就绪' : (skill ? statusText(skill.status) : '未注册')));
     chip.addEventListener('click', event => {
       event.preventDefault();
       event.stopPropagation();
@@ -1481,12 +1743,12 @@ function syncPlanCardButtons(card) {
   const busy = isSessionBusy(state.sid);
   const confirm = card.querySelector('.confirm-btn');
   if (confirm && !confirm.dataset.executing) {
-    confirm.disabled = busy || !(card._candidates && card._candidates.length);
+    confirm.disabled = busy || !(planView(card).candidates && planView(card).candidates.length);
   }
   const replan = card.querySelector('.replan-btn');
   if (replan && !replan.dataset.executing) replan.disabled = busy;
   const dismiss = card.querySelector('.dismiss-plan-btn');
-  if (dismiss && !dismiss.dataset.executing) dismiss.disabled = !(card._plan && card._plan.id);
+  if (dismiss && !dismiss.dataset.executing) dismiss.disabled = !(planView(card).plan && planView(card).plan.id);
 }
 
 function syncAllPlanButtons() {
@@ -1496,8 +1758,8 @@ function syncAllPlanButtons() {
 function selectedCandidateForCard(card) {
   if (!card) return null;
   const checked = card.querySelector('input[type="radio"]:checked');
-  const key = checked ? checked.value : card._selectedKey;
-  const candidates = card._candidates || [];
+  const key = checked ? checked.value : planView(card).selectedKey;
+  const candidates = planView(card).candidates || [];
   return candidates.find((candidate, index) => String(candidate.id ?? index + 1) === String(key)) || candidates[0] || null;
 }
 
@@ -1505,11 +1767,11 @@ function createPlanCard(plan) {
   const candidates = Array.isArray(plan.candidates) ? plan.candidates : [];
   const card = el('article', 'plan-card');
   if (plan.id !== undefined && plan.id !== null) card.dataset.planId = String(plan.id);
-  card._plan = {...plan, status: plan.status || 'pending'};
-  card._candidates = candidates;
+  planView(card).plan = {...plan, status: plan.status || 'pending'};
+  planView(card).candidates = candidates;
   const head = el('div', 'plan-head');
-  head.append(el('strong', '', '候选工作流'));
-  head.append(el('span', 'muted', plan.planner ? `由 ${plan.planner} 生成` : '由智能体生成'));
+  head.append(el('strong', '', plan.source_run_id ? '下一步方案' : '候选工作流'));
+  head.append(el('span', 'muted', '由智能体生成'));
   card.append(head);
   const catalogSize = Array.isArray(plan.catalog) ? plan.catalog.length : state.skills.length;
   card.append(el('p', 'plan-summary', candidates.length
@@ -1537,7 +1799,7 @@ function createPlanCard(plan) {
     radio.setAttribute('aria-label', `选择方案：${candidate.name || `候选方案 ${index + 1}`}`);
     radio.addEventListener('change', () => {
       if (!radio.checked) return;
-      card._selectedKey = key;
+      planView(card).selectedKey = key;
       $$('.candidate', list).forEach(node => node.classList.toggle('selected', node.dataset.candidateKey === key));
     });
     choice.append(radio);
@@ -1546,6 +1808,7 @@ function createPlanCard(plan) {
     candidateHead.append(el('span', 'tag', `${Number(candidate.rounds) || 1} 轮`));
     wrap.append(candidateHead);
     if (candidate.reason) wrap.append(el('p', 'candidate-reason', candidate.reason));
+    if (candidate.search_query) wrap.append(el('p', 'candidate-reason', `检索词：${candidate.search_query}`));
     const warnings = candidateWarnings(candidate);
     if (warnings.length) {
       const note = el('div', 'capability-note');
@@ -1577,7 +1840,7 @@ function createPlanCard(plan) {
   card.append(status);
 
   const selectedCandidate = candidates[selectedIndex];
-  card._selectedKey = selectedCandidate ? String(selectedCandidate.id ?? selectedIndex + 1) : '';
+  planView(card).selectedKey = selectedCandidate ? String(selectedCandidate.id ?? selectedIndex + 1) : '';
   syncPlanCardButtons(card);
   return card;
 }
@@ -1585,8 +1848,8 @@ function createPlanCard(plan) {
 function buildConfirmedPlanCard(plan, candidate) {
   const card = el('article', 'plan-card plan-confirmed');
   if (plan && plan.id !== undefined && plan.id !== null) card.dataset.planId = String(plan.id);
-  card._plan = plan ? {...plan, status: 'confirmed', chosen: candidate} : {status: 'confirmed'};
-  card._candidates = candidate ? [candidate] : [];
+  planView(card).plan = plan ? {...plan, status: 'confirmed', chosen: candidate} : {status: 'confirmed'};
+  planView(card).candidates = candidate ? [candidate] : [];
   const head = el('div', 'plan-head');
   head.append(el('strong', '', '已确认方案'));
   head.append(el('span', 'badge ready', '已确认'));
@@ -1597,6 +1860,7 @@ function buildConfirmedPlanCard(plan, candidate) {
     titleRow.append(el('span', 'tag', `${Number(candidate.rounds) || 1} 轮`));
     card.append(titleRow);
     if (candidate.reason) card.append(el('p', 'candidate-reason', candidate.reason));
+    if (candidate.search_query) card.append(el('p', 'candidate-reason', `检索词：${candidate.search_query}`));
     card.append(buildStepChips(candidate));
   } else {
     card.append(el('p', 'muted', '方案已确认执行。'));
@@ -1607,8 +1871,8 @@ function buildConfirmedPlanCard(plan, candidate) {
 function transformPlanConfirmed(card, plan, candidate) {
   if (!card) return;
   card.className = 'plan-card plan-confirmed';
-  card._plan = {...plan, status: 'confirmed', chosen: candidate};
-  card._candidates = [candidate];
+  planView(card).plan = {...plan, status: 'confirmed', chosen: candidate};
+  planView(card).candidates = [candidate];
   card.replaceChildren();
   const head = el('div', 'plan-head');
   head.append(el('strong', '', '已确认方案'), el('span', 'badge ready', '已确认'));
@@ -1617,13 +1881,14 @@ function transformPlanConfirmed(card, plan, candidate) {
   titleRow.append(el('strong', '', candidate.name || '候选方案'), el('span', 'tag', `${Number(candidate.rounds) || 1} 轮`));
   card.append(titleRow);
   if (candidate.reason) card.append(el('p', 'candidate-reason', candidate.reason));
+  if (candidate.search_query) card.append(el('p', 'candidate-reason', `检索词：${candidate.search_query}`));
   card.append(buildStepChips(candidate));
 }
 
 function transformPlanDismissed(card, text) {
   if (!card) return;
   card.className = 'plan-card plan-dismissed';
-  if (card._plan) card._plan.status = 'dismissed';
+  if (planView(card).plan) planView(card).plan.status = 'dismissed';
   card.replaceChildren();
   const head = el('div', 'plan-head');
   head.append(el('strong', '', '方案未执行'), el('span', 'badge', '已忽略'));
@@ -1633,16 +1898,16 @@ function transformPlanDismissed(card, text) {
 function buildDismissedPlanCard(plan) {
   const card = el('article', 'plan-card plan-dismissed');
   if (plan && plan.id !== undefined && plan.id !== null) card.dataset.planId = String(plan.id);
-  card._plan = plan ? {...plan, status: 'dismissed'} : {status: 'dismissed'};
-  card._candidates = Array.isArray(plan?.candidates) ? plan.candidates : [];
+  planView(card).plan = plan ? {...plan, status: 'dismissed'} : {status: 'dismissed'};
+  planView(card).candidates = Array.isArray(plan?.candidates) ? plan.candidates : [];
   const head = el('div', 'plan-head');
   head.append(el('strong', '', '方案未执行'), el('span', 'badge', '已忽略'));
-  card.append(head, el('p', 'muted', `已忽略 ${card._candidates.length || '该'} 个候选方案，未创建执行任务。`));
+  card.append(head, el('p', 'muted', `已忽略 ${planView(card).candidates.length || '该'} 个候选方案，未创建执行任务。`));
   return card;
 }
 
 async function executePlanSelection(card, button) {
-  const plan = card._plan;
+  const plan = planView(card).plan;
   const candidate = selectedCandidateForCard(card);
   if (!plan || !candidate) {
     showToast('请先选择一个候选方案');
@@ -1675,6 +1940,10 @@ async function executePlanSelection(card, button) {
     state.activities.set(sid, {kind: 'running', runId, progressLabel: '准备中…'});
     syncComposerState();
     updateChatHeader();
+    if (state.sid !== sid) {
+      loadSessions({quiet: true});
+      return;
+    }
     const initialRun = {
       id: runId,
       session_id: sid,
@@ -1717,7 +1986,7 @@ async function executePlanSelection(card, button) {
 }
 
 async function dismissPlanCard(card, button) {
-  const plan = card._plan;
+  const plan = planView(card).plan;
   if (!plan || plan.id === undefined || plan.id === null) {
     showToast('方案尚未保存，无法忽略');
     return;
@@ -1741,7 +2010,7 @@ async function dismissPlanCard(card, button) {
 }
 
 async function replanPlan(card, button) {
-  const plan = card._plan;
+  const plan = planView(card).plan;
   const request = plan && plan.request ? plan.request : {};
   const message = request.message || '';
   if (!message) {
@@ -1754,8 +2023,15 @@ async function replanPlan(card, button) {
     return;
   }
   if (button.dataset.executing) return;
+  const oldPlanId = plan && plan.id;
+  const oldStatus = card ? card.className : '';
   const controller = new AbortController();
   state.activities.set(sid, {kind: 'planning', action: 'replan', controller});
+  if (card) {
+    card.classList.add('replanning');
+    setPlanStatus(card, '正在重新规划…', false);
+    card.querySelectorAll('button').forEach(node => { node.disabled = true; });
+  }
   button.dataset.executing = 'true';
   button.textContent = '正在重新规划…';
   syncComposerState();
@@ -1764,24 +2040,27 @@ async function replanPlan(card, button) {
   setHint('正在重新规划…');
   announce('正在重新规划候选方案');
   const payload = {session_id: sid, message, rounds: Number(request.rounds) || 2, silent: true};
+  if (oldPlanId !== undefined && oldPlanId !== null) payload.replaces_plan = oldPlanId;
   if (request.scenario) payload.scenario = request.scenario;
   if (request.goals) payload.goals = request.goals;
   try {
     const data = await api('/api/plans', payload, {signal: controller.signal, timeout: 95000});
     if (state.sid === sid) {
       if (data && data.kind === 'workflow' && data.id) {
-        if (plan.id !== undefined && plan.id !== null) {
-          api(`/api/plans/${encodeURIComponent(plan.id)}/dismiss`, {method: 'POST'}, {timeout: 10000}).then(() => {
-            if (card.isConnected) transformPlanDismissed(card, '已重新规划，原方案已忽略。');
-          }).catch(() => {});
-        }
         const pinnedBefore = isNearBottom();
-        renderPlanResult(data, sid, {pinnedBefore});
+        if (!card.isConnected) renderPlanResult(data, sid, {pinnedBefore});
+        else {
+          const turnId = card.closest('.turn') ? card.closest('.turn').dataset.turnId : undefined;
+          const oldCard = card;
+          renderPlanResult(data, sid, {pinnedBefore, turnId: turnId || undefined});
+          oldCard.remove();
+        }
         setHint('已生成新的候选方案');
         announce('已重新生成候选方案');
       } else {
         const reply = (data && data.reply) || '已根据当前任务重新给出说明。';
-        appendMessage('assistant', reply, {allowRegenerate: true});
+        appendMessage('assistant', reply, {allowRegenerate: true, turnId: card.closest('.turn')?.dataset.turnId});
+        if (card.isConnected) card.remove();
         setHint('已回复');
         announce('已重新规划并回复');
       }
@@ -1789,11 +2068,14 @@ async function replanPlan(card, button) {
     }
   } catch (error) {
     if (card.isConnected) {
+      card.classList.remove('replanning');
       if (error.name === 'AbortError') {
+        card.className = oldStatus;
         setPlanStatus(card, '已取消重新规划。', false);
         setHint('已取消');
         announce('已取消重新规划');
       } else {
+        card.className = oldStatus;
         setPlanStatus(card, `重新规划失败：${error.message}`, true,
           isModelError(error) ? [{label: '模型设置', onClick: () => openModelSettings(button)}] : []);
         setHint('执行失败 · 可重试');
@@ -1821,15 +2103,16 @@ function renderPlanResult(data, sid, opts = {}) {
   const pinnedBefore = opts.pinnedBefore !== undefined ? opts.pinnedBefore : isNearBottom();
   const hasWorkflow = data.kind === 'workflow' && Array.isArray(data.candidates) && data.candidates.length > 0;
   const reply = data.reply || (hasWorkflow ? '已生成候选工作流，请选择一个方案确认执行。' : '已收到你的问题，但暂未生成可执行方案。');
+  const turnId = opts.turnId || data.turn_id || undefined;
   if (hasWorkflow) {
-    appendMessage('assistant', reply, {allowRegenerate: false, pinnedBefore});
+    appendMessage('assistant', reply, {allowRegenerate: false, pinnedBefore, turnId});
     const plan = {...data, status: 'pending', chosen: null, created: new Date().toISOString()};
     const card = createPlanCard(plan);
-    const box = messagesBox();
-    if (box) box.append(card);
+    const host = (turnId ? findTurnSection(turnId) : activeTurnSection()) || messagesBox();
+    if (host) host.append(card);
     afterContentChange(pinnedBefore, false);
   } else {
-    appendMessage('assistant', reply, {allowRegenerate: true, pinnedBefore});
+    appendMessage('assistant', reply, {allowRegenerate: true, pinnedBefore, turnId});
   }
   updateChatHeader();
 }
@@ -1866,8 +2149,35 @@ function isRunSettled(run) {
   return run.status === 'suspended' && !isBackgroundActive(run);
 }
 
+function runOutcomeText(run) {
+  const outputs = Array.isArray(run && run.result && run.result.outputs) ? run.result.outputs : [];
+  if (!outputs.length) return '已完成';
+  const counts = {ok: 0, needs_input: 0, not_implemented: 0, skipped: 0, error: 0};
+  for (const output of outputs) {
+    const status = output && output.result && output.result.status;
+    if (status === 'ok') counts.ok++;
+    else if (status === 'needs_input') counts.needs_input++;
+    else if (status === 'not_implemented') counts.not_implemented++;
+    else if (status === 'skipped') counts.skipped++;
+    else if (status === 'error' || status === 'failed') counts.error++;
+  }
+  const parts = [];
+  if (counts.ok) parts.push(`${counts.ok} 步成功`);
+  if (counts.needs_input) parts.push(`${counts.needs_input} 步需要补充输入`);
+  if (counts.not_implemented) parts.push(`${counts.not_implemented} 步即将支持`);
+  if (counts.skipped) parts.push(`${counts.skipped} 步已跳过`);
+  if (counts.error) parts.push(`${counts.error} 步失败`);
+  return parts.length ? `已完成 · ${parts.join('，')}` : '已完成';
+}
+
+function runModeLabel(mode) {
+  if (!mode) return '';
+  if (mode === 'demo' || mode === 'mock' || mode === 'offline') return '内置演示';
+  return 'AI 模型';
+}
+
 function runStateText(status, run) {
-  if (status === 'completed') return '执行完成';
+  if (status === 'completed') return runOutcomeText(run);
   if (status === 'failed') return '执行失败';
   if (status === 'cancelled') return '已取消';
   if (status === 'suspended') {
@@ -1914,9 +2224,9 @@ function safeJson(value) {
 
 function stageResultState(result) {
   const status = result && result.status;
-  if (status === 'not_implemented') return {stateClass: 'pending', label: '待实现'};
+  if (status === 'not_implemented') return {stateClass: 'pending', label: '即将支持'};
   if (status === 'skipped') return {stateClass: 'skipped', label: '已跳过'};
-  if (status === 'needs_input') return {stateClass: 'warn', label: '需补充输入'};
+  if (status === 'needs_input') return {stateClass: 'warn', label: '需要补充输入'};
   if (status === 'error' || status === 'failed') return {stateClass: 'failed', label: '失败'};
   return {stateClass: 'done', label: '已完成'};
 }
@@ -1927,9 +2237,7 @@ function initRunShell(card) {
   headMain.append(el('strong', '', '执行进度'));
   const stateNode = el('span', 'run-state', '工作流执行中…');
   headMain.append(stateNode);
-  const idNode = el('span', 'run-id', `#${String(card.dataset.runId).slice(0, 8)}`);
-  idNode.title = `运行 ID：${card.dataset.runId}`;
-  head.append(headMain, idNode);
+  head.append(headMain);
 
   const metrics = el('div', 'run-metrics');
   const progressLabel = el('span', 'run-progress-label', '准备中…');
@@ -1940,26 +2248,29 @@ function initRunShell(card) {
   const fill = el('span', 'run-progress-fill');
   fill.style.width = '0%';
   bar.append(fill);
+  const details = el('details', 'run-details');
+  const detailSummary = el('summary', 'run-details-summary', '执行细节');
   const timeline = el('div', 'run-timeline');
+  details.append(detailSummary, timeline);
   const poll = el('div', 'poll-status');
   poll.hidden = true;
   poll.setAttribute('role', 'status');
   const result = el('div', 'run-result');
   const actions = el('div', 'run-actions');
   actions.hidden = true;
-  card.append(head, metrics, bar, timeline, poll, result, actions);
-  card._ui = {state: stateNode, progressLabel, timer, fill, bar, timeline, poll, result, actions};
+  card.append(head, metrics, bar, result, details, poll, actions);
+  viewOf(card).ui = {state: stateNode, progressLabel, timer, fill, bar, timeline, details, detailSummary, poll, result, actions};
 }
 
 function startRunTimer(card) {
   clearRunTimer(card);
   const tick = () => {
-    if (!card._ui || !card._ui.timer || card._terminal) return;
-    const seconds = Math.max(0, (Date.now() - card._startedAt) / 1000);
-    card._ui.timer.textContent = `已用时 ${formatClock(seconds)}`;
+    if (!viewOf(card).ui || !viewOf(card).ui.timer || viewOf(card).terminal) return;
+    const seconds = Math.max(0, (Date.now() - viewOf(card).startedAt) / 1000);
+    viewOf(card).ui.timer.textContent = `已用时 ${formatDurationMs(seconds * 1000)}`;
   };
   tick();
-  card._timerId = setInterval(tick, 1000);
+  viewOf(card).timerId = setInterval(tick, 1000);
 }
 
 function processRunEvent(card, run, event, index) {
@@ -1967,37 +2278,42 @@ function processRunEvent(card, run, event, index) {
   let key;
   if (event.event_id !== undefined && event.event_id !== null) key = `id:${event.event_id}`;
   else key = `idx:${index}:${safeJson(event).slice(0, 80)}`;
-  if (card._seenEvents.has(key)) return;
-  card._seenEvents.add(key);
+  if (viewOf(card).seenEvents.has(key)) return;
+  viewOf(card).seenEvents.add(key);
   const type = event.type;
   if (type === 'memory') {
     const keys = Array.isArray(event.keys) ? event.keys : [];
     const row = el('div', 'disclosure-row');
-    row.append(el('span', 'disclosure-tag', '记忆'));
-    row.append(el('span', '', `已载入 ${keys.length ? keys.join('、') : '无'} · 历史 ${Number(event.history_count) || 0} 条`));
-    card._ui.timeline.append(row);
+    row.append(el('span', 'disclosure-tag', '执行依据'));
+    row.append(el('span', '', `会话记忆：${keys.length ? keys.join('、') : '无'}`));
+    row.append(el('span', 'muted', `历史 ${Number(event.history_count) || 0} 条`));
+    viewOf(card).ui.timeline.append(row);
   } else if (type === 'disclosure') {
     const row = el('div', 'disclosure-row');
     const level = event.level || 'L1';
     row.dataset.level = level;
-    row.append(el('span', 'disclosure-tag', level));
+    const tag = el('span', 'disclosure-tag', '执行依据');
+    tag.title = `披露级别 ${level}`;
+    row.append(tag);
     if (level === 'L1') {
       const count = Array.isArray(event.catalog) ? event.catalog.length : 0;
-      row.append(el('span', '', `目录披露：${count} 个 Skill`));
+      row.append(el('span', '', `可用能力目录：${count} 项`));
     } else if (level === 'L2') {
       const skill = skillName(event.skill_id || '');
-      row.append(el('span', '', `指令披露：${skill}${event.round ? ` · 第 ${event.round} 轮` : ''}`));
+      row.append(el('span', '', `调用说明：${skill}${event.round ? ` · 第 ${event.round} 轮` : ''}`));
     } else {
       const skill = skillName(event.skill_id || '');
-      row.append(el('span', '', `接口与 Schema 披露：${skill}`));
+      row.append(el('span', '', `接口定义：${skill}`));
     }
-    card._ui.timeline.append(row);
+    viewOf(card).ui.timeline.append(row);
   } else if (type === 'stage') {
     updateStageRow(card, event);
+  } else if (type === 'phase' && event.name === 'summary_and_next_plan') {
+    viewOf(card).summarizing = true;
   } else if (type === 'error') {
-    card._errorEvent = event.message || '运行失败';
+    viewOf(card).errorEvent = event.message || '运行失败';
   } else if (type === 'done') {
-    card._doneEvent = true;
+    viewOf(card).doneEvent = true;
   }
 }
 
@@ -2006,13 +2322,13 @@ function updateStageRow(card, event) {
   const rowKey = event.index !== undefined && event.index !== null
     ? `index:${event.index}`
     : `round:${round}:${event.skill_id || 'skill'}`;
-  let entry = card._stageRows.get(rowKey);
+  let entry = viewOf(card).stageRows.get(rowKey);
   if (!entry) {
     const row = el('div', 'stage-call');
     row.dataset.stageKey = rowKey;
-    entry = {row, data: {}};
-    card._stageRows.set(rowKey, entry);
-    card._ui.timeline.append(row);
+    entry = {row, data: {}, refs: {}};
+    viewOf(card).stageRows.set(rowKey, entry);
+    viewOf(card).ui.timeline.append(row);
   }
   Object.assign(entry.data, event, {round});
   const status = event.status || 'running';
@@ -2051,46 +2367,110 @@ function updateStageRow(card, event) {
   entry.data.statusLabel = statusLabel;
   entry.row.className = `stage-call ${stateClass}`;
   entry.row.dataset.status = stateClass;
-  entry.row.replaceChildren();
+  const title = event.title || skillName(event.skill_id || '') || event.skill_id || '步骤';
+  const refs = entry.refs;
+  if (refs.main) {
+    refs.title.textContent = title;
+    refs.round.textContent = round ? `第 ${round} 轮` : '';
+    refs.round.hidden = !round;
+    const indexText = event.index !== undefined && event.index !== null
+      ? (event.total ? `步骤 ${event.index}/${event.total}` : `步骤 ${event.index}`)
+      : '';
+    refs.index.textContent = indexText;
+    refs.index.hidden = !indexText;
+    refs.status.className = `stage-status ${stateClass}`;
+    refs.status.textContent = statusLabel;
+    const durationText = event.duration_ms !== undefined && event.duration_ms !== null ? formatDurationMs(event.duration_ms) : '';
+    refs.duration.textContent = durationText;
+    refs.duration.hidden = !durationText;
+    const noteText = event.note ? String(event.note) : '';
+    if (noteText !== (refs.noteText || '')) {
+      refs.noteText = noteText;
+      refs.note.textContent = '';
+      refs.note.hidden = !noteText;
+      if (noteText) refs.note.innerHTML = renderMarkdown(noteText);
+    }
+    updateStageRawResult(entry, event, status, title);
+    syncRunDetailSummary(card);
+    return;
+  }
 
   const dot = el('span', 'stage-dot');
   dot.setAttribute('aria-hidden', 'true');
   const main = el('div', 'stage-main');
   const line = el('div', 'stage-line');
-  line.append(el('span', 'stage-title', event.title || skillName(event.skill_id || '') || event.skill_id || '步骤'));
-  if (event.round) line.append(el('span', 'stage-round', `第 ${event.round} 轮`));
-  if (event.index !== undefined && event.index !== null) {
-    line.append(el('span', 'stage-index', event.total ? `步骤 ${event.index}/${event.total}` : `步骤 ${event.index}`));
+  const titleNode = el('span', 'stage-title', title);
+  const roundNode = el('span', 'stage-round', round ? `第 ${round} 轮` : '');
+  roundNode.hidden = !round;
+  const indexText = event.index !== undefined && event.index !== null
+    ? (event.total ? `步骤 ${event.index}/${event.total}` : `步骤 ${event.index}`)
+    : '';
+  const indexNode = el('span', 'stage-index', indexText);
+  indexNode.hidden = !indexText;
+  const statusNode = el('span', `stage-status ${stateClass}`, statusLabel);
+  const durationText = event.duration_ms !== undefined && event.duration_ms !== null ? formatDurationMs(event.duration_ms) : '';
+  const durationNode = el('span', 'stage-duration', durationText);
+  durationNode.hidden = !durationText;
+  line.append(titleNode, roundNode, indexNode, statusNode, durationNode);
+  const noteNode = el('div', 'stage-note markdown-body');
+  noteNode.hidden = true;
+  main.append(line, noteNode);
+  entry.row.append(dot, main);
+  entry.refs = {main, title: titleNode, round: roundNode, index: indexNode, status: statusNode, duration: durationNode, note: noteNode, noteText: ''};
+  const noteText = event.note ? String(event.note) : '';
+  if (noteText) {
+    entry.refs.noteText = noteText;
+    noteNode.hidden = false;
+    noteNode.innerHTML = renderMarkdown(noteText);
   }
-  line.append(el('span', `stage-status ${stateClass}`, statusLabel));
-  if (event.duration_ms !== undefined && event.duration_ms !== null) {
-    line.append(el('span', 'stage-duration', formatDurationMs(event.duration_ms)));
-  }
-  main.append(line);
-  if (event.note) {
-    const note = el('div', 'stage-note markdown-body');
-    note.innerHTML = renderMarkdown(event.note);
-    main.append(note);
-  }
-  if (status !== 'running' && event.result !== undefined && event.result !== null) {
-    const details = el('details', 'raw-result');
-    details.append(el('summary', '', '查看 Skill 返回结果'));
+  updateStageRawResult(entry, event, status, title);
+}
+
+function updateStageRawResult(entry, event, status, title) {
+  const main = entry.refs && entry.refs.main;
+  if (!main) return;
+  const hasResult = status !== 'running' && event.result !== undefined && event.result !== null;
+  let details = entry.refs.rawDetails;
+  if (!hasResult) return;
+  if (!details) {
+    details = el('details', 'raw-result');
+    entry.refs.rawDetails = details;
+    details.append(el('summary', '', `查看「${title}」原始结果`));
     const pre = el('pre', 'code-block');
     const code = document.createElement('code');
-    code.textContent = safeJson(event.result);
     pre.append(code);
     details.append(pre);
+    details._code = code;
+    details._resultRef = event.result;
+    details._title = title;
+    code.textContent = safeJson(event.result);
     main.append(details);
+    return;
   }
-  entry.row.append(dot, main);
+  if (details._title !== title) {
+    details._title = title;
+    const summary = details.querySelector('summary');
+    if (summary) summary.textContent = `查看「${title}」原始结果`;
+  }
+  if (details._resultRef !== event.result) {
+    details._resultRef = event.result;
+    if (details._code) details._code.textContent = safeJson(event.result);
+  }
+}
+
+function syncRunDetailSummary(card) {
+  const ui = viewOf(card).ui;
+  if (!ui || !ui.detailSummary) return;
+  const stageCount = viewOf(card).stageRows.size;
+  ui.detailSummary.textContent = `执行细节${stageCount ? ` · ${stageCount} 步` : ''}`;
 }
 
 function updateRunProgress(card) {
-  const ui = card._ui;
-  const run = card._run || {};
+  const ui = viewOf(card).ui;
+  const run = viewOf(card).run || {};
   if (!ui) return {label: '准备中…', completed: 0, total: 0, current: 0};
   let total = 0;
-  for (const entry of card._stageRows.values()) {
+  for (const entry of viewOf(card).stageRows.values()) {
     const value = Number(entry.data && entry.data.total);
     if (Number.isFinite(value) && value > total) total = value;
   }
@@ -2101,7 +2481,7 @@ function updateRunProgress(card) {
   }
   let completed = 0;
   let runningEntry = null;
-  for (const entry of card._stageRows.values()) {
+  for (const entry of viewOf(card).stageRows.values()) {
     const data = entry.data || {};
     if (data.stateClass === 'running' || data.status === 'running') runningEntry = entry;
     else if (data.stateClass === 'done' || data.stateClass === 'skipped') completed++;
@@ -2129,6 +2509,9 @@ function updateRunProgress(card) {
     const index = Number(data.index) || completed + 1;
     current = total ? Math.min(total, Math.max(index, completed)) : index;
     label = `正在执行第 ${data.index || completed + 1}${total ? `/${total}` : ''} 步 · ${data.title || skillName(data.skill_id || '') || '步骤'}`;
+  } else if (viewOf(card).summarizing) {
+    label = '正在总结并生成下一步方案…';
+    current = total;
   } else if (completed > 0) {
     label = `已完成 ${completed}${total ? `/${total}` : ''} 步`;
   }
@@ -2139,12 +2522,10 @@ function updateRunProgress(card) {
   const sid = card.dataset.sessionId;
   if (!terminal && state.sid === sid) {
     const activity = state.activities.get(sid);
-    if (activity && activity.kind === 'running') {
+    if (activity && activity.kind === 'running' && activity.runId === card.dataset.runId) {
       activity.progressLabel = label;
       setHint(`执行中 · ${label}`);
-      if (activity.runId === card.dataset.runId) {
-        showBanner('running', `当前会话正在执行（${label}），完成后可继续提问`);
-      }
+      showBanner('running', `当前会话正在执行（${label}），完成后可继续提问`);
     }
   }
   return {label, completed, total, current};
@@ -2155,14 +2536,19 @@ function buildRunCard(run, sid) {
   const card = el('article', `run-card ${status}`);
   card.dataset.runId = run.id;
   card.dataset.sessionId = sid || run.session_id || state.sid || '';
-  card._run = run;
-  card._stageRows = new Map();
-  card._seenEvents = new Set();
-  card._terminal = false;
-  card._startedAt = (parseDate(run.created) || new Date()).getTime();
+  viewOf(card).run = run;
+  viewOf(card).stageRows = new Map();
+  viewOf(card).seenEvents = new Set();
+  viewOf(card).terminal = false;
+  viewOf(card).startedAt = (parseDate(run.created) || new Date()).getTime();
   initRunShell(card);
   const events = Array.isArray(run.events) ? run.events : [];
   events.forEach((event, index) => processRunEvent(card, run, event, index));
+  if (viewOf(card).ui) {
+    viewOf(card).ui.details.open = !['completed', 'cancelled'].includes(status);
+    const stageCount = viewOf(card).stageRows.size;
+    viewOf(card).ui.detailSummary.textContent = `执行细节${stageCount ? ` · ${stageCount} 步` : ''}`;
+  }
   updateRunProgress(card);
   if (isSettledRunStatus(status)) {
     finalizeRunCard(card, run, {restored: true});
@@ -2173,10 +2559,10 @@ function buildRunCard(run, sid) {
 }
 
 function syncBackgroundCard(card, run) {
-  if (!card || !card._ui || !run || run.status !== 'suspended') return;
+  if (!card || !viewOf(card).ui || !run || run.status !== 'suspended') return;
   const bg = backgroundStatus(run);
   card.classList.toggle('background', bg === 'running' || bg === 'ready');
-  card._ui.state.textContent = runStateText('suspended', run);
+  viewOf(card).ui.state.textContent = runStateText('suspended', run);
   updateRunProgress(card);
   renderRunResult(card, run);
 }
@@ -2192,11 +2578,51 @@ function addWarningCallouts(host, warnings) {
   host.append(callout);
 }
 
-function buildPerformanceSummary(result) {
+function buildInversePerformanceSummary(data, warnings, opts = {}) {
+  const section = el('section', 'prediction-summary');
+  const roundText = opts.rounds ? ` · 第 ${opts.rounds.join('、')} 轮` : '';
+  section.append(el('h4', '', `逆向设计 · 帕累托候选${roundText}`));
+  const route = data.profile === '6xxx-sheet' ? '6xxx 板材人工时效' : '6xxx 挤压人工时效';
+  section.append(el('p', 'muted', `${route} · 评估 ${data.evaluated_count} 组 · 前沿 ${data.pareto_size} 组`));
+  const fields = {ss: ['固溶温度', '℃'], age: ['时效温度', '℃'], hours: ['时效时长', ' h']};
+  data.candidates.forEach((candidate, index) => {
+    const details = el('details', 'raw-result');
+    const pred = candidate.pred;
+    const numbers = `UTS ${formatNumber(pred.UTS, 2)} MPa · YS ${formatNumber(pred.YS, 2)} MPa · EL ${formatNumber(pred.EL, 2)}%`;
+    const status = candidate.meets_targets ? '预测超出全部目标' : '存在未越线目标';
+    details.append(el('summary', '', `候选 ${index + 1} · ${numbers} · ${status}`));
+    const chemistry = [];
+    const process = [];
+    for (const [key, value] of Object.entries(candidate.input)) {
+      if (typeof value !== 'number') continue;
+      if (fields[key]) {
+        const [label, unit] = fields[key];
+        process.push(`${label} ${formatNumber(value, 4)}${unit}`);
+      } else {
+        chemistry.push(`${key[0].toUpperCase() + key.slice(1)} ${formatNumber(value, 4)}`);
+      }
+    }
+    details.append(el('p', '', `成分（wt%） ${chemistry.join('、')}`));
+    details.append(el('p', '', `工艺 ${process.join('、')}`));
+    const comparisons = Object.entries(candidate.comparison).map(([key, goal]) =>
+      `${key} 目标 > ${goal.threshold} ${data.units[key]}，预测余量 ${formatNumber(goal.margin, 2)} ${data.units[key]}`);
+    details.append(el('p', '', comparisons.join('；')));
+    addWarningCallouts(details, candidate.warnings);
+    section.append(details);
+  });
+  addWarningCallouts(section, warnings);
+  return section;
+}
+
+function buildPerformanceSummary(result, opts = {}) {
   const data = result && result.data;
   if (!data) return null;
+  if (data.mode === 'inverse' && Array.isArray(data.candidates)) {
+    return buildInversePerformanceSummary(data, result.warnings, opts);
+  }
   const section = el('section', 'prediction-summary');
-  section.append(el('h4', '', '性能预测结果'));
+  const roundText = opts.rounds ? ` · 第 ${opts.rounds.join('、')} 轮` : '';
+  section.append(el('h4', '', `性能预测结果${roundText}`));
   if (result.status === 'ok' && data.pred) {
     const grid = el('dl', 'prediction-grid');
     const entries = [
@@ -2248,7 +2674,9 @@ function buildPerformanceSummary(result) {
     if (Array.isArray(data.warnings)) data.warnings.forEach(item => {
       if (!warnings.includes(item)) warnings.push(item);
     });
-    addWarningCallouts(section, warnings);
+    const conclusionText = String(opts.conclusion || '').replace(/\s+/g, ' ').trim();
+    const visibleWarnings = warnings.filter(item => String(item || '').replace(/\s+/g, ' ').trim() !== conclusionText);
+    addWarningCallouts(section, visibleWarnings);
     const support = data.support;
     const supportText = typeof support === 'string' || typeof support === 'number' ? ` · 支撑度：${support}` : '';
     if (data.version) section.append(el('p', 'muted prediction-version', `模型版本：${data.version}${supportText}`));
@@ -2256,14 +2684,16 @@ function buildPerformanceSummary(result) {
   }
   if (result.status === 'needs_input') {
     const warnings = Array.isArray(result.warnings) ? result.warnings.filter(Boolean) : [];
-    if (warnings.length) {
+    const conclusionText = String(opts.conclusion || '').replace(/\s+/g, ' ').trim();
+    const visibleWarnings = warnings.filter(item => String(item || '').replace(/\s+/g, ' ').trim() !== conclusionText);
+    if (visibleWarnings.length) {
       const callout = el('div', 'callout warn');
       callout.append(el('strong', 'callout-title', '需要补充输入'));
       const list = el('ul');
-      warnings.forEach(item => list.append(el('li', '', String(item))));
+      visibleWarnings.forEach(item => list.append(el('li', '', String(item))));
       callout.append(list);
       section.append(callout);
-    } else {
+    } else if (!warnings.length) {
       section.append(el('p', 'muted', '需要补充确定的成分与工艺参数后才能进行性能预测。'));
     }
     return section;
@@ -2272,11 +2702,11 @@ function buildPerformanceSummary(result) {
 }
 
 function renderRunResult(card, run) {
-  const host = card._ui && card._ui.result;
+  const host = viewOf(card).ui && viewOf(card).ui.result;
   if (!host) return;
   host.replaceChildren();
   const status = run.status || '';
-  const errorMessage = run.error || card._errorEvent || '';
+  const errorMessage = run.error || viewOf(card).errorEvent || '';
   if (errorMessage && status !== 'completed') {
     const title = status === 'cancelled'
       ? '已停止执行'
@@ -2294,11 +2724,46 @@ function renderRunResult(card, run) {
       conclusion.innerHTML = renderMarkdown(result.conclusion);
       host.append(conclusion);
     }
+    if (result.follow_up) {
+      host.append(el('p', 'muted', result.follow_up));
+    }
     const outputs = Array.isArray(result.outputs) ? result.outputs : [];
+    const webEvidence = outputs
+      .filter(output => output?.skill_id === 'web-search')
+      .flatMap(output => output.result?.evidence || []);
+    if (webEvidence.length) {
+      const section = el('section');
+      section.append(el('h4', '', '联网搜索来源'));
+      const list = el('ol');
+      for (const source of webEvidence) {
+        if (typeof source.url !== 'string' || !/^https?:\/\//i.test(source.url)) continue;
+        const item = el('li');
+        const link = el('a', '', source.title || source.url);
+        link.href = source.url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        item.append(link);
+        if (source.snippet) item.append(el('p', '', source.snippet));
+        list.append(item);
+      }
+      section.append(list);
+      host.append(section);
+    }
     let hasPerformance = false;
+    const performanceGroups = new Map();
     for (const output of outputs) {
-      if (!output || output.skill_id !== 'performance') continue;
-      const block = buildPerformanceSummary(output.result);
+      if (!output || output.skill_id !== 'performance' || !output.result) continue;
+      const signature = safeJson({status: output.result.status, data: output.result.data});
+      const round = Number(output.round) || 1;
+      let group = performanceGroups.get(signature);
+      if (!group) {
+        group = {rounds: [], result: output.result};
+        performanceGroups.set(signature, group);
+      }
+      if (!group.rounds.includes(round)) group.rounds.push(round);
+    }
+    for (const group of performanceGroups.values()) {
+      const block = buildPerformanceSummary(group.result, {rounds: group.rounds, conclusion: result.conclusion});
       if (block) {
         host.append(block);
         hasPerformance = true;
@@ -2323,10 +2788,11 @@ function renderRunResult(card, run) {
       host.append(section);
     }
     const meta = el('div', 'run-meta');
+    if (run.id) meta.append(el('span', 'tag', `运行 ID：${run.id}`));
     if (result.requirements && result.requirements.scenario) {
       meta.append(el('span', 'tag', `场景：${result.requirements.scenario}`));
     }
-    if (result.mode) meta.append(el('span', 'tag', `模式：${result.mode}`));
+    if (result.mode) meta.append(el('span', 'tag', `模式：${runModeLabel(result.mode)}`));
     if (result.duration_ms !== undefined && result.duration_ms !== null) {
       meta.append(el('span', 'tag', `耗时：${formatDurationMs(result.duration_ms) || `${Math.round(result.duration_ms)} ms`}`));
     }
@@ -2344,7 +2810,7 @@ function renderRunResult(card, run) {
 }
 
 function renderRunActions(card, run) {
-  const host = card._ui && card._ui.actions;
+  const host = viewOf(card).ui && viewOf(card).ui.actions;
   if (!host) return;
   host.replaceChildren();
   const status = run.status || '';
@@ -2373,7 +2839,7 @@ function renderRunActions(card, run) {
       replanButton.addEventListener('click', () => replanFromRun(run, replanButton));
       host.append(replanButton);
     }
-    if (isModelError({message: run.error || card._errorEvent || ''})) {
+    if (isModelError({message: run.error || viewOf(card).errorEvent || ''})) {
       const modelButton = el('button', 'ghost', '模型设置');
       modelButton.type = 'button';
       modelButton.addEventListener('click', () => openModelSettings(modelButton));
@@ -2401,34 +2867,39 @@ function renderRunActions(card, run) {
 }
 
 function finalizeRunCard(card, run, opts = {}) {
-  if (card._terminal) return;
-  card._terminal = true;
+  if (viewOf(card).terminal) return;
+  viewOf(card).terminal = true;
   clearRunTimer(card);
   const status = run.status || 'failed';
   card.classList.remove('running', 'completed', 'failed', 'cancelled', 'suspended', 'background');
   card.classList.add(status);
   const bg = status === 'suspended' ? backgroundStatus(run) : null;
   if (bg === 'running' || bg === 'ready') card.classList.add('background');
-  if (card._ui) {
-    card._ui.state.textContent = runStateText(status, run);
-    if (card._ui.poll) {
-      card._ui.poll.hidden = true;
-      card._ui.poll.replaceChildren();
+  if (viewOf(card).ui) {
+    viewOf(card).ui.state.textContent = runStateText(status, run);
+    if (viewOf(card).ui.details) {
+      viewOf(card).ui.details.open = status === 'failed' || status === 'suspended';
+      const stageCount = viewOf(card).stageRows.size;
+      viewOf(card).ui.detailSummary.textContent = `执行细节${stageCount ? ` · ${stageCount} 步` : ''}`;
+    }
+    if (viewOf(card).ui.poll) {
+      viewOf(card).ui.poll.hidden = true;
+      viewOf(card).ui.poll.replaceChildren();
     }
   }
   updateRunProgress(card);
   const resultDuration = run.result && Number(run.result.duration_ms);
   const durationMs = Number.isFinite(resultDuration) && resultDuration >= 0
     ? resultDuration
-    : Math.max(0, Date.now() - card._startedAt);
-  if (card._ui && card._ui.timer) {
-    card._ui.timer.textContent = durationMs ? `总用时 ${formatClock(durationMs / 1000)}` : '已结束';
+    : Math.max(0, Date.now() - viewOf(card).startedAt);
+  if (viewOf(card).ui && viewOf(card).ui.timer) {
+    viewOf(card).ui.timer.textContent = durationMs ? `总用时 ${formatDurationMs(durationMs)}` : '已结束';
   }
   renderRunResult(card, run);
   const sid = card.dataset.sessionId || run.session_id;
   const activity = state.activities.get(sid);
   if (activity && activity.runId === run.id) state.activities.delete(sid);
-  if (state.sid === sid) {
+  if (state.sid === sid && !isSessionBusy(sid)) {
     clearBanner('running');
     syncComposerState();
     updateChatHeader();
@@ -2452,6 +2923,11 @@ function finalizeRunCard(card, run, opts = {}) {
   if (!opts.restored) {
     loadSessions({quiet: true});
     if (status === 'completed') {
+      const nextPlan = run.result?.next_plan;
+      if (nextPlan && state.sid === sid && card.isConnected &&
+          !$('.plan-card[data-plan-id="' + CSS.escape(nextPlan.id) + '"]', messagesBox())) {
+        renderPlanResult(nextPlan, sid);
+      }
       const conclusion = run.result && run.result.conclusion;
       announce(conclusion ? `执行完成：${String(conclusion).slice(0, 120)}` : '工作流执行完成');
     } else if (status === 'cancelled') {
@@ -2478,21 +2954,21 @@ function finalizeRunCard(card, run, opts = {}) {
 }
 
 function reactivateRunCard(card, run, label) {
-  card._terminal = false;
-  card._errorEvent = '';
-  card._doneEvent = false;
+  viewOf(card).terminal = false;
+  viewOf(card).errorEvent = '';
+  viewOf(card).doneEvent = false;
   const duration = run.result && Number(run.result.duration_ms);
-  card._startedAt = Date.now() - (Number.isFinite(duration) && duration >= 0 ? duration : 0);
-  card._run = {...(card._run || run), ...run, status: 'running', error: null, result: null};
+  viewOf(card).startedAt = Date.now() - (Number.isFinite(duration) && duration >= 0 ? duration : 0);
+  viewOf(card).run = {...(viewOf(card).run || run), ...run, status: 'running', error: null, result: null};
   card.classList.remove('completed', 'failed', 'cancelled', 'suspended', 'background');
   card.classList.add('running');
-  if (card._ui) {
-    card._ui.state.textContent = runStateText('running');
-    card._ui.result.replaceChildren();
-    card._ui.actions.replaceChildren();
-    card._ui.actions.hidden = true;
+  if (viewOf(card).ui) {
+    viewOf(card).ui.state.textContent = runStateText('running');
+    viewOf(card).ui.result.replaceChildren();
+    viewOf(card).ui.actions.replaceChildren();
+    viewOf(card).ui.actions.hidden = true;
     hidePollStatus(card);
-    card._ui.progressLabel.textContent = label;
+    viewOf(card).ui.progressLabel.textContent = label;
   }
   startRunTimer(card);
   updateRunProgress(card);
@@ -2537,7 +3013,7 @@ async function resumeSuspendedRun(card, button, run, action) {
       try {
         const latest = await api(`/api/runs/${encodeURIComponent(runId)}`, undefined, {timeout: 15000});
         applyRunUpdate(card, latest);
-        if (isRunSettled(latest) && !card._terminal) finalizeRunCard(card, latest, {restored: true});
+        if (isRunSettled(latest) && !viewOf(card).terminal) finalizeRunCard(card, latest, {restored: true});
       } catch {
         // keep the suspended card as-is when the refresh also fails
       }
@@ -2556,7 +3032,7 @@ async function cancelSuspendedRun(card, button, run) {
   try {
     await api(`/api/runs/${encodeURIComponent(runId)}/cancel`, {method: 'POST'}, {timeout: 15000});
     const updated = await api(`/api/runs/${encodeURIComponent(runId)}`, undefined, {timeout: 15000});
-    card._terminal = false;
+    viewOf(card).terminal = false;
     applyRunUpdate(card, updated);
     finalizeRunCard(card, updated);
     if (state.sid === sid) syncComposerState();
@@ -2568,11 +3044,18 @@ async function cancelSuspendedRun(card, button, run) {
 }
 
 function applyRunUpdate(card, run) {
-  card._run = run;
+  const previous = viewOf(card).run;
+  if (viewOf(card).terminal && previous?.status === 'suspended' && run.status !== 'suspended') {
+    if (run.status === 'running') reactivateRunCard(card, run, '后台已返回 · 继续执行');
+    else viewOf(card).terminal = false;
+  }
+  viewOf(card).run = run;
   const events = Array.isArray(run.events) ? run.events : [];
   events.forEach((event, index) => processRunEvent(card, run, event, index));
   updateRunProgress(card);
-  if (run.status === 'suspended' && card._terminal) syncBackgroundCard(card, run);
+  if (run.status === 'suspended' && viewOf(card).terminal && backgroundStatus(previous) !== backgroundStatus(run)) {
+    syncBackgroundCard(card, run);
+  }
 }
 
 function pollerKey(sid, runId) {
@@ -2586,7 +3069,7 @@ function stopPoller(sid, runId) {
     poller.stopped = true;
     if (poller.timer) clearTimeout(poller.timer);
     if (poller.controller) poller.controller.abort();
-    if (poller.card && !poller.card._terminal) clearRunTimer(poller.card);
+    if (poller.card && !viewOf(poller.card).terminal) clearRunTimer(poller.card);
     state.pollers.delete(key);
   };
   if (sid && runId) {
@@ -2608,14 +3091,14 @@ function stopAllPollers() {
 }
 
 function hidePollStatus(card) {
-  const poll = card && card._ui && card._ui.poll;
+  const poll = card && viewOf(card).ui && viewOf(card).ui.poll;
   if (!poll) return;
   poll.hidden = true;
   poll.replaceChildren();
 }
 
 function showPollStatus(card, text, withReconnect) {
-  const poll = card && card._ui && card._ui.poll;
+  const poll = card && viewOf(card).ui && viewOf(card).ui.poll;
   if (!poll) return;
   poll.hidden = false;
   poll.replaceChildren(el('span', 'poll-status-text', text));
@@ -2627,16 +3110,6 @@ function showPollStatus(card, text, withReconnect) {
       const sid = card.dataset.sessionId;
       const runId = card.dataset.runId;
       if (!sid || !runId) return;
-      const activity = state.activities.get(sid);
-      if (!activity || activity.runId !== runId) {
-        state.activities.set(sid, {kind: 'running', runId, progressLabel: card._ui.progressLabel.textContent || '执行中…'});
-        if (state.sid === sid) {
-          syncComposerState();
-          updateChatHeader();
-        }
-        renderSessions();
-      }
-      if (state.sid === sid) setHint('执行中 · 正在重新连接进度…');
       startRunPoll(runId, sid, card);
     });
     poll.append(button);
@@ -2651,7 +3124,7 @@ function startRunPoll(runId, sid, card) {
     existing.stopped = true;
     if (existing.timer) clearTimeout(existing.timer);
     if (existing.controller) existing.controller.abort();
-    if (existing.card && existing.card !== card && !existing.card._terminal) clearRunTimer(existing.card);
+    if (existing.card && existing.card !== card && !viewOf(existing.card).terminal) clearRunTimer(existing.card);
     state.pollers.delete(key);
   }
   const poller = {key, runId, sid, card, stopped: false, controller: null, timer: null, failures: 0, pollCount: 0};
@@ -2672,11 +3145,9 @@ async function pollRunOnce(poller) {
     poller.failures = 0;
     poller.pollCount++;
     hidePollStatus(poller.card);
-    if (poller.card.isConnected || poller.card._terminal === false) {
-      applyRunUpdate(poller.card, run);
-    }
+    applyRunUpdate(poller.card, run);
+    if (isSettledRunStatus(run.status)) finalizeRunCard(poller.card, run);
     if (isRunSettled(run)) {
-      finalizeRunCard(poller.card, run);
       if (state.pollers.get(poller.key) === poller) state.pollers.delete(poller.key);
       poller.stopped = true;
       return;
@@ -2688,12 +3159,14 @@ async function pollRunOnce(poller) {
       return;
     }
     if (!state.activities.has(poller.sid)) {
-      const label = poller.card._ui && poller.card._ui.progressLabel
-        ? poller.card._ui.progressLabel.textContent : '执行中…';
+      const label = viewOf(poller.card).ui && viewOf(poller.card).ui.progressLabel
+        ? viewOf(poller.card).ui.progressLabel.textContent : '执行中…';
       state.activities.set(poller.sid, {kind: 'running', runId: poller.runId, progressLabel: label});
       if (state.sid === poller.sid) {
+        clearBanner('suspended');
         syncComposerState();
         updateChatHeader();
+        updateRunProgress(poller.card);
       } else {
         renderSessions();
       }
@@ -2796,11 +3269,14 @@ async function replanFromRun(run, button) {
   const payload = {session_id: sid, message, rounds: Number(request.rounds) || 2, silent: true};
   if (request.scenario) payload.scenario = request.scenario;
   if (request.goals) payload.goals = request.goals;
+  if (run.plan_id !== undefined && run.plan_id !== null) payload.replaces_plan = run.plan_id;
   try {
     const data = await api('/api/plans', payload, {signal: controller.signal, timeout: 95000});
     if (state.sid === sid) {
       const pinnedBefore = isNearBottom();
-      renderPlanResult(data, sid, {pinnedBefore});
+      const turnNode = button.closest('.turn');
+      const turnId = turnNode ? adoptTurn(turnNode, data && data.turn_id) : (data && data.turn_id);
+      renderPlanResult(data, sid, {pinnedBefore, turnId});
       loadSessions({quiet: true});
       setHint(data && data.kind === 'workflow' ? '已生成候选方案' : '已回复');
       announce(data && data.kind === 'workflow' ? '已重新生成候选方案' : '已重新规划并回复');
@@ -2850,49 +3326,45 @@ function renderWelcome() {
   wrap.append(steps);
   const boundary = el('div', 'welcome-boundary');
   boundary.append(el('strong', '', '能力边界'));
-  boundary.append(el('p', '', '已就绪：文献检索、性能预测、知识图谱、数据库查询；待实现：需求分析、成分设计、组织与相、制备工艺、多目标决策。涉及待实现 Skill 的方案会先给出占位结果与能力提示，不会伪造预测数据。'));
+  boundary.append(el('p', '', '已就绪：文献检索、性能预测、知识图谱、数据库查询。即将支持：需求分析、成分设计、组织与相、制备工艺、多目标决策；涉及这些能力的方案会先给出占位结果与说明，不会伪造预测数据。'));
   wrap.append(boundary);
   wrap.append(el('p', 'muted welcome-foot', '也可以直接点击下方示例任务快速开始。'));
   box.append(wrap);
 }
 
 function fallbackTimeline(data) {
-  const items = [];
-  (Array.isArray(data.messages) ? data.messages : []).forEach(message => items.push({type: 'message', ...message}));
-  const plans = Array.isArray(data.all_plans) ? data.all_plans : Array.isArray(data.plans) ? data.plans : [];
-  plans.forEach(plan => items.push({type: 'plan', ...plan}));
-  (Array.isArray(data.runs) ? data.runs : []).forEach(run => items.push({type: 'run', ...run}));
-  return items
-    .map((item, index) => ({item, index, time: (parseDate(item.created) || new Date(0)).getTime()}))
-    .sort((a, b) => (a.time - b.time) || (a.index - b.index))
-    .map(entry => entry.item);
+  return Array.isArray(data && data.timeline) ? data.timeline : [];
 }
 
 function renderTimelineItem(item, sid) {
   const box = messagesBox();
   if (!box || !item) return null;
-  const type = item.type || (item.role ? 'message' : item.skill_id ? 'plan' : null);
-  if (type === 'message' || item.role) {
+  const kind = item.kind || item.type || (item.role ? 'message' : null);
+  const turnId = item.turn_id ? String(item.turn_id) : null;
+  if (kind === 'message' || item.role) {
     const role = item.role === 'user' ? 'user' : 'assistant';
     const content = item.content || '';
     if (!String(content).trim()) return null;
     appendMessage(role, content, {
       time: item.created,
+      turnId,
+      quiet: true,
       allowEdit: role === 'user',
       allowRegenerate: role === 'assistant'
     });
     return null;
   }
-  if (type === 'plan') {
+  if (kind === 'plan') {
     const candidates = Array.isArray(item.candidates) ? item.candidates : [];
     const status = item.status || 'pending';
+    const host = (turnId ? ensureTurn(turnId) : activeTurnSection()) || box;
     if (status === 'dismissed' && !candidates.length && !item.reply) {
       const card = buildDismissedPlanCard(item);
-      box.append(card);
-      return null;
+      host.append(card);
+      return card;
     }
     if (item.reply) {
-      appendMessage('assistant', item.reply, {time: item.created, allowRegenerate: false});
+      appendMessage('assistant', item.reply, {time: item.created, turnId, quiet: true, allowRegenerate: false});
     }
     let card;
     if (status === 'confirmed') {
@@ -2907,14 +3379,15 @@ function renderTimelineItem(item, sid) {
     } else {
       card = createPlanCard({...item, status: 'pending', chosen: null});
     }
-    box.append(card);
-    return null;
+    host.append(card);
+    return card;
   }
-  if (type === 'run') {
+  if (kind === 'run') {
     const run = {...item, session_id: item.session_id || sid};
     if (!run.id) return null;
     const card = buildRunCard(run, sid);
-    box.append(card);
+    const host = (turnId ? ensureTurn(turnId) : activeTurnSection()) || box;
+    host.append(card);
     return card;
   }
   return null;
@@ -2935,8 +3408,7 @@ async function restoreSession(id) {
       storeSid(null);
       state.sessionDetail = null;
       state.timeline = [];
-      state.hasTimeline = false;
-      state.activities.delete(id);
+            state.activities.delete(id);
       stopPoller(id);
       clearMessagesDom();
       renderWelcome();
@@ -2948,10 +3420,12 @@ async function restoreSession(id) {
       showToast('会话不存在或已被删除，已回到新对话');
       return;
     }
-    showBanner('restore', `会话加载失败：${error.message}`, () => reloadCurrentSession());
+    clearBanner('restore');
     clearMessagesDom();
-    renderWelcome();
-    appendErrorMessage(`会话加载失败：${error.message}`, {retry: () => reloadCurrentSession()});
+    appendErrorMessage(`会话加载失败：${error.message}`, {
+      title: '会话加载失败',
+      retry: () => reloadCurrentSession()
+    });
     setHint('会话加载失败 · 可重试');
     updateChatHeader();
     syncComposerFromSession();
@@ -2961,20 +3435,18 @@ async function restoreSession(id) {
   if (seq !== state.restoreSeq) return;
   state.sessionDetail = data;
   state.timeline = Array.isArray(data.timeline) ? data.timeline : [];
-  state.hasTimeline = Array.isArray(data.timeline);
   clearMessagesDom();
-  const timeline = state.hasTimeline ? state.timeline : fallbackTimeline(data);
+  const timeline = state.timeline;
   let runningRun = null;
   let runningCard = null;
   let suspendedRun = null;
-  let suspendedCard = null;
   for (const item of timeline) {
     const card = renderTimelineItem(item, id);
     if (item && item.type === 'run') {
       const status = item.status || 'running';
       if (status === 'suspended') {
         suspendedRun = item;
-        suspendedCard = card;
+        if (card && isBackgroundActive(item)) startRunPoll(item.id, id, card);
         continue;
       }
       if (!isTerminalRunStatus(status) && card) {
@@ -2983,15 +3455,16 @@ async function restoreSession(id) {
       }
     }
   }
+  state.activeTurnId = null;
   if (runningRun && runningCard) {
-    const label = (runningCard._ui && runningCard._ui.progressLabel.textContent) || '执行中…';
+    const label = (viewOf(runningCard).ui && viewOf(runningCard).ui.progressLabel.textContent) || '执行中…';
     state.activities.set(id, {kind: 'running', runId: runningRun.id, progressLabel: label});
   }
   const box = messagesBox();
   if (!box || !box.childElementCount) renderWelcome();
   else scrollToBottom();
   if (runningRun && runningCard) {
-    const label = (runningCard._ui && runningCard._ui.progressLabel.textContent) || '执行中…';
+    const label = (viewOf(runningCard).ui && viewOf(runningCard).ui.progressLabel.textContent) || '执行中…';
     const activity = state.activities.get(id);
     if (activity && activity.runId === runningRun.id) activity.progressLabel = label;
     if (state.sid === id) {
@@ -2999,12 +3472,6 @@ async function restoreSession(id) {
       setHint(`执行中 · ${label}`);
     }
     startRunPoll(runningRun.id, id, runningCard);
-  } else if (suspendedRun && suspendedCard && isBackgroundActive(suspendedRun)) {
-    if (state.sid === id) {
-      showBanner('suspended', suspendedBannerText(suspendedRun));
-      setHint(suspendedHintText(suspendedRun));
-    }
-    startRunPoll(suspendedRun.id, id, suspendedCard);
   } else if (state.sid === id) {
     if (suspendedRun) {
       showBanner('suspended', suspendedBannerText(suspendedRun));
@@ -3025,8 +3492,7 @@ function selectSession(id) {
   storeSid(id);
   state.sessionDetail = null;
   state.timeline = [];
-  state.hasTimeline = false;
-  clearBanner('restore');
+    clearBanner('restore');
   clearMessagesDom();
   const box = messagesBox();
   if (box) box.append(el('p', 'messages-loading', '正在加载会话…'));
@@ -3107,38 +3573,61 @@ function readParams() {
     {key: 'yield_strength', selector: '#goal-yield', label: '目标屈服强度', max: 2000},
     {key: 'elongation', selector: '#goal-elongation', label: '目标伸长率', max: 100}
   ];
-  const values = {};
-  let hasAny = false;
+  const goals = {};
   for (const def of definitions) {
     const field = $(def.selector);
     const raw = (field?.value || '').trim();
-    if (raw === '') {
-      values[def.key] = undefined;
-      continue;
-    }
+    if (raw === '') continue;
     const number = Number(raw);
     if (!Number.isFinite(number) || number <= 0 || number > def.max) {
-      return {error: `${def.label}需要是 0 到 ${def.max} 之间的正数`, field};
+      return {error: `${def.label}需要是 1 到 ${def.max} 之间的正数`, field};
     }
-    values[def.key] = number;
-    hasAny = true;
+    goals[def.key] = number;
   }
   const payload = {};
-  if (hasAny) {
-    payload.goals = {
-      tensile: values.tensile ?? DEFAULT_GOALS.tensile,
-      yield_strength: values.yield_strength ?? DEFAULT_GOALS.yield_strength,
-      elongation: values.elongation ?? DEFAULT_GOALS.elongation
-    };
-  }
+  if (Object.keys(goals).length) payload.goals = goals;
   if (scenario) payload.scenario = scenario;
   return {payload};
+}
+
+function updateGoalChips() {
+  const host = $('#active-goals');
+  if (!host) return;
+  const params = readParams();
+  const payload = params.payload || {};
+  const chips = [];
+  if (payload.scenario) chips.push({label: `场景：${payload.scenario}`});
+  const goalLabels = {tensile: '抗拉', yield_strength: '屈服', elongation: '伸长率'};
+  for (const [key, value] of Object.entries(payload.goals || {})) {
+    chips.push({label: `${goalLabels[key] || key} ${value}`, key});
+  }
+  host.replaceChildren();
+  for (const chip of chips) {
+    const node = el('span', 'goal-chip');
+    node.append(el('span', '', chip.label));
+    const remove = el('button', 'goal-chip-remove', '×');
+    remove.type = 'button';
+    remove.setAttribute('aria-label', `移除${chip.label}`);
+    remove.addEventListener('click', () => {
+      if (chip.key) {
+        const field = $(`#goal-${{tensile: 'tensile', yield_strength: 'yield', elongation: 'elongation'}[chip.key]}`);
+        if (field) field.value = '';
+      } else if (payload.scenario) {
+        const select = $('#scenario');
+        if (select) select.value = '';
+      }
+      updateGoalChips();
+    });
+    node.append(remove);
+    host.append(node);
+  }
+  host.hidden = chips.length === 0;
 }
 
 function deriveSessionTitle(text) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim();
   if (!clean) return '材料设计会话';
-  return clean.length > 22 ? `${clean.slice(0, 22)}…` : clean;
+  return clean.length > 26 ? `${clean.slice(0, 26)}…` : clean;
 }
 
 async function stopCurrentActivity() {
@@ -3228,7 +3717,8 @@ async function submitPrompt() {
       if (controller.signal.aborted) throw abortError();
     }
     const userNode = appendMessage('user', text, {allowEdit: true});
-    const pendingBubble = appendPendingAssistant('正在理解任务…');
+    const pendingBubble = appendPendingAssistant('正在理解需求…');
+    startPendingStages(pendingBubble, ['正在理解需求…', '正在匹配能力…', '正在起草方案…']);
     const activity = {kind: 'planning', action: 'submit', controller, sid};
     state.activities.set(sid, activity);
     state.submitting = false;
@@ -3247,10 +3737,11 @@ async function submitPrompt() {
         timeout: 95000
       });
       handled = true;
-      if (pendingBubble && pendingBubble.isConnected) pendingBubble.remove();
+      dismissPending(pendingBubble);
       if (state.sid === sid) {
+        const turnId = adoptTurn(userNode && userNode.closest('.turn'), data && data.turn_id);
         const pinnedBefore = isNearBottom();
-        renderPlanResult(data, sid, {pinnedBefore});
+        renderPlanResult(data, sid, {pinnedBefore, turnId});
         const hasWorkflow = data && data.kind === 'workflow' && Array.isArray(data.candidates) && data.candidates.length;
         setHint(hasWorkflow ? '已生成候选方案，请选择并确认执行' : '已回复');
         announce(hasWorkflow ? '已生成候选方案，请选择并确认执行' : '已收到回复');
@@ -3258,13 +3749,12 @@ async function submitPrompt() {
       loadSessions({quiet: true});
     } catch (error) {
       handled = true;
-      if (pendingBubble && pendingBubble.isConnected) pendingBubble.remove();
+      dismissPending(pendingBubble);
       if (error && error.name === 'AbortError') {
-        if (userNode && userNode.isConnected) userNode.remove();
         writeDraft(sid, originalValue);
         if (state.sid === sid) {
+          if (userNode && userNode.isConnected) appendCancelledTurn(userNode, text);
           restorePromptIfEmpty(originalValue);
-          appendNotice('已取消生成，输入内容已恢复。');
           setHint('已取消');
           announce('已取消生成');
         } else {
@@ -3272,8 +3762,10 @@ async function submitPrompt() {
         }
       } else if (state.sid === sid) {
         const errorNode = appendErrorMessage(`请求失败：${error.message}`, {
+          title: '请求失败',
           retry: () => retryPlanSubmit({sid, text, params, userNode, errorNode, originalValue}),
           edit: true,
+          editText: text,
           openModel: isModelError(error)
         });
         restorePromptIfEmpty(originalValue);
@@ -3301,11 +3793,13 @@ async function submitPrompt() {
     } else {
       const message = sid ? `请求失败：${outerError.message}` : `无法创建会话：${outerError.message}`;
       const errorNode = appendErrorMessage(message, {
+        title: sid ? '请求失败' : '无法创建会话',
         retry: () => {
           if (errorNode && errorNode.isConnected) errorNode.remove();
-          submitPrompt();
+          return submitPrompt();
         },
         edit: true,
+        editText: text,
         openModel: isModelError(outerError)
       });
       setHint('执行失败 · 可重试');
@@ -3338,7 +3832,8 @@ async function retryPlanSubmit({sid, text, params, userNode, errorNode, original
   syncComposerState();
   updateChatHeader();
   renderSessions();
-  const pendingBubble = appendPendingAssistant('正在重试请求…');
+  const pendingBubble = appendPendingAssistant('正在重试请求…', {turnId: userNode && userNode.closest('.turn') ? userNode.closest('.turn').dataset.turnId : undefined});
+  startPendingStages(pendingBubble, ['正在理解需求…', '正在匹配能力…', '正在起草方案…']);
   if (prompt && prompt.value.trim() === originalValue.trim()) {
     prompt.value = '';
     updatePromptMeta();
@@ -3351,23 +3846,23 @@ async function retryPlanSubmit({sid, text, params, userNode, errorNode, original
       signal: controller.signal,
       timeout: 95000
     });
-    if (pendingBubble && pendingBubble.isConnected) pendingBubble.remove();
+    dismissPending(pendingBubble);
     if (state.sid === sid) {
+      const turnId = adoptTurn(userNode && userNode.closest('.turn'), data && data.turn_id);
       const pinnedBefore = isNearBottom();
-      renderPlanResult(data, sid, {pinnedBefore});
+      renderPlanResult(data, sid, {pinnedBefore, turnId});
       const hasWorkflow = data && data.kind === 'workflow' && Array.isArray(data.candidates) && data.candidates.length;
       setHint(hasWorkflow ? '已生成候选方案，请选择并确认执行' : '已回复');
       announce(hasWorkflow ? '已生成候选方案，请选择并确认执行' : '已收到回复');
     }
     loadSessions({quiet: true});
   } catch (error) {
-    if (pendingBubble && pendingBubble.isConnected) pendingBubble.remove();
+    dismissPending(pendingBubble);
     if (error && error.name === 'AbortError') {
-      if (userNode && userNode.isConnected) userNode.remove();
       writeDraft(sid, originalValue);
       if (state.sid === sid) {
+        if (userNode && userNode.isConnected) appendCancelledTurn(userNode, text);
         restorePromptIfEmpty(originalValue);
-        appendNotice('已取消生成，输入内容已恢复。');
         setHint('已取消');
         announce('已取消生成');
       } else {
@@ -3375,8 +3870,10 @@ async function retryPlanSubmit({sid, text, params, userNode, errorNode, original
       }
     } else if (state.sid === sid) {
       const nextError = appendErrorMessage(`请求失败：${error.message}`, {
+        title: '请求失败',
         retry: () => retryPlanSubmit({sid, text, params, userNode, errorNode: nextError, originalValue}),
         edit: true,
+        editText: text,
         openModel: isModelError(error)
       });
       restorePromptIfEmpty(originalValue);
@@ -3416,53 +3913,69 @@ async function regenerateFromMessage(article) {
   }
   const sid = state.sid;
   if (isSessionBusy(sid) || state.submitting) {
-    showToast('当前会话已有任务进行中，请等待完成或先停止');
+    showToast('当前会话已有任务运行中，请等待完成或先停止');
     return;
   }
-  let previous = article.previousElementSibling;
-  while (previous && !previous.classList.contains('user')) previous = previous.previousElementSibling;
-  let text = '';
-  if (previous) {
-    text = previous._rawText || (previous.querySelector('.message-text')?.textContent || '');
+  const turn = article.closest('.turn');
+  const turnId = turn ? turn.dataset.turnId : '';
+  let userNode = turn ? turn.querySelector('.message.user') : null;
+  if (!userNode) {
+    let previous = article.previousElementSibling;
+    while (previous && !previous.classList.contains('user')) previous = previous.previousElementSibling;
+    userNode = previous;
   }
-  text = String(text || '').trim();
-  if (!text) {
+  const text = userNode ? (MESSAGE_TEXT.get(userNode) || userNode.querySelector('.message-text')?.textContent || '') : '';
+  const question = String(text || '').trim();
+  if (!question) {
     showToast('找不到对应的原始问题，无法重新生成');
     return;
   }
   const controller = new AbortController();
+  const localTurn = turn || (article.closest('.turn'));
   state.activities.set(sid, {kind: 'planning', action: 'regenerate', controller});
   syncComposerState();
   updateChatHeader();
   renderSessions();
-  const pending = appendPendingAssistant('正在重新生成回复…');
+  const pending = appendPendingAssistant('正在重新生成回复…', {turnId: turnId || undefined, cancel: false});
   setHint('正在重新生成…');
   announce('正在重新生成回复');
   try {
-    const data = await api('/api/plans', {session_id: sid, message: text, rounds: 2, silent: true}, {
-      signal: controller.signal,
-      timeout: 95000
-    });
-    if (pending && pending.isConnected) pending.remove();
+    const payload = {session_id: sid, message: question, rounds: 2, silent: true};
+    if (turnId && !turnId.startsWith('local-')) payload.regenerate_of = turnId;
+    const data = await api('/api/plans', payload, {signal: controller.signal, timeout: 95000});
+    dismissPending(pending);
     if (state.sid === sid) {
-      if (article.isConnected) article.remove();
       const pinnedBefore = isNearBottom();
-      renderPlanResult(data, sid, {pinnedBefore});
+      const targetTurn = localTurn || (userNode && userNode.closest('.turn'));
+      const newTurnId = adoptTurn(targetTurn, data && data.turn_id);
+      if (targetTurn && targetTurn.isConnected) {
+        Array.from(targetTurn.children).forEach(node => {
+          if (!node.classList.contains('user')) node.remove();
+        });
+      } else if (article.isConnected) {
+        article.remove();
+      }
+      renderPlanResult(data, sid, {pinnedBefore, turnId: newTurnId});
       const hasWorkflow = data && data.kind === 'workflow' && Array.isArray(data.candidates) && data.candidates.length;
       setHint(hasWorkflow ? '已生成候选方案，请选择并确认执行' : '已回复');
       announce('已重新生成回复');
     }
     loadSessions({quiet: true});
   } catch (error) {
-    if (pending && pending.isConnected) pending.remove();
+    dismissPending(pending);
     if (state.sid === sid) {
       if (error && error.name === 'AbortError') {
+        if (userNode && userNode.isConnected && localTurn && localTurn.isConnected) appendCancelledTurn(userNode, question);
         setHint('已取消');
         announce('已取消重新生成');
       } else {
         appendErrorMessage(`重新生成失败：${error.message}`, {
+          title: '重新生成失败',
           openModel: isModelError(error),
-          retry: () => regenerateFromMessage(article)
+          edit: true,
+          editText: question,
+          turnId: turnId || undefined,
+          retry: () => regenerateFromMessage(userNode && userNode.isConnected ? userNode : article)
         });
         setHint('执行失败 · 可重试');
         announce(`重新生成失败：${error.message}`);
@@ -3477,68 +3990,135 @@ async function regenerateFromMessage(article) {
   }
 }
 
-function buildSessionReport() {
-  const box = messagesBox();
-  if (!box) return '';
-  const detail = state.sessionDetail || {};
-  const title = String(detail.title || $('#chat-title')?.textContent || '材料设计会话').trim();
-  const lines = [`# ${title}`, '', `- 导出时间：${formatDateTime(new Date().toISOString())}`, ''];
-  const nodes = $$('.message, .plan-card, .run-card', box);
-  for (const node of nodes) {
-    if (node.classList.contains('message')) {
-      if (node.classList.contains('pending') || node.classList.contains('notice')) continue;
-      const role = node.classList.contains('user') ? '你' : node.classList.contains('error') ? '系统' : '智能体';
-      const text = node._rawText || node.querySelector('.message-text')?.textContent || node.textContent.trim();
-      if (!String(text).trim()) continue;
-      lines.push(`## ${role}`, '', String(text).trim(), '');
-    } else if (node.classList.contains('plan-card')) {
-      if (node.classList.contains('plan-confirmed')) {
-        const name = node.querySelector('.plan-confirmed-title strong')?.textContent || '方案';
-        const chips = $$('.skill-chip .chip-label', node).map(item => item.textContent);
-        lines.push('## 已确认方案', '', name, '');
-        if (chips.length) lines.push(`步骤：${chips.join(' → ')}`, '');
-      } else if (node.classList.contains('plan-dismissed')) {
-        lines.push('## 方案未执行', '');
+function reportSteps(candidate) {
+  const steps = Array.isArray(candidate && candidate.steps) ? candidate.steps : [];
+  return steps.map(id => skillName(id)).join(' → ');
+}
+
+function reportPredictions(output) {
+  const result = output && output.result;
+  const data = result && result.data;
+  if (!data || typeof data !== 'object') return [];
+  if (data.mode === 'inverse' && Array.isArray(data.candidates)) {
+    return data.candidates.map((candidate, index) => {
+      const pred = candidate.pred || {};
+      return `候选 ${index + 1}：UTS ${formatNumber(pred.UTS, 2)} MPa · YS ${formatNumber(pred.YS, 2)} MPa · EL ${formatNumber(pred.EL, 2)}%（${candidate.meets_targets ? '预测超出全部目标' : '存在未越线目标'}）`;
+    });
+  }
+  if (!data.pred) return [];
+  const lines = [];
+  for (const [label, key, unit] of [['抗拉强度', 'UTS', 'MPa'], ['屈服强度', 'YS', 'MPa'], ['伸长率', 'EL', '%']]) {
+    if (data.pred[key] === undefined || data.pred[key] === null) continue;
+    lines.push(`${label}：${formatNumber(data.pred[key], 2)} ${(data.units && data.units[key]) || unit}`);
+  }
+  return lines;
+}
+
+function sessionReportMarkdown(detail) {
+  const data = detail || {};
+  const timeline = Array.isArray(data.timeline) ? data.timeline : [];
+  const title = String(data.title || '材料设计会话').trim();
+  const lines = [`# ${title}`, '', `- 导出时间：${formatDateTime(new Date().toISOString())}`];
+  if (data.created) lines.push(`- 会话创建：${formatDateTime(data.created)}`);
+  lines.push('');
+
+  let hasContent = false;
+  for (const item of timeline) {
+    const kind = item.kind || item.type;
+    const when = item.created ? formatDateTime(item.created) : '';
+    if (kind === 'message') {
+      const content = String(item.content || '').trim();
+      if (!content) continue;
+      hasContent = true;
+      const role = item.role === 'user' ? '你' : '智能体';
+      lines.push(`## ${role}${when ? ` · ${when}` : ''}`, '', content, '');
+      continue;
+    }
+    if (kind === 'plan') {
+      hasContent = true;
+      const status = item.status || 'pending';
+      const candidates = Array.isArray(item.candidates) ? item.candidates : [];
+      if (item.reply) lines.push(`### 智能体 · ${when || '回复'}`, '', String(item.reply).trim(), '');
+      if (status === 'confirmed') {
+        const chosen = item.chosen || candidates[0] || null;
+        lines.push(`## 已确认方案${when ? ` · ${when}` : ''}`, '');
+        if (chosen) {
+          lines.push(`- 方案：${chosen.name || '候选方案'}（${Number(chosen.rounds) || 1} 轮）`);
+          if (chosen.reason) lines.push(`- 理由：${chosen.reason}`);
+          const steps = reportSteps(chosen);
+          if (steps) lines.push(`- 步骤：${steps}`);
+        }
+        lines.push('');
+      } else if (status === 'dismissed' || status === 'superseded') {
+        lines.push(`## 方案未执行${when ? ` · ${when}` : ''}`, '', status === 'superseded' ? '该方案已被新方案替换。' : '该方案已被忽略，未创建执行任务。', '');
       } else {
-        lines.push('## 候选工作流', '');
-        $$('.candidate', node).forEach(candidate => {
-          const name = candidate.querySelector('.candidate-name')?.textContent;
-          if (!name) return;
-          const reason = candidate.querySelector('.candidate-reason')?.textContent;
-          const steps = $$('.skill-chip .chip-label', candidate).map(item => item.textContent).join(' → ');
-          lines.push(`- ${name}${reason ? `：${reason}` : ''}${steps ? `（${steps}）` : ''}`);
+        lines.push(`## 候选工作流${when ? ` · ${when}` : ''}`, '');
+        candidates.forEach((candidate, index) => {
+          if (!candidate) return;
+          const steps = reportSteps(candidate);
+          lines.push(`${index + 1}. **${candidate.name || '候选方案'}**${candidate.reason ? `：${candidate.reason}` : ''}${steps ? `（${steps}）` : ''}`);
         });
         lines.push('');
       }
-    } else if (node.classList.contains('run-card')) {
-      const run = node._run || {};
-      lines.push('## 工作流执行', '', `- 状态：${runStateText(run.status, run)}`);
-      const stages = $$('.stage-call .stage-title', node).map(item => item.textContent);
-      if (stages.length) lines.push(`- 步骤：${stages.join(' → ')}`);
-      if (run.result && run.result.conclusion) {
-        lines.push('', '### 结论', '', String(run.result.conclusion).trim());
+      continue;
+    }
+    if (kind === 'run') {
+      hasContent = true;
+      const result = item.result || {};
+      const statusMap = {completed: '已完成', done: '已完成', failed: '执行失败', error: '执行失败', cancelled: '已取消', suspended: '已挂起', running: '执行中', pending: '等待中'};
+      const status = statusMap[item.status] || item.status || '未知';
+      lines.push(`## 工作流执行${when ? ` · ${when}` : ''}`, '', `- 状态：${status}`);
+      if (Number.isFinite(Number(result.duration_ms))) lines.push(`- 耗时：${formatDurationMs(Number(result.duration_ms))}`);
+      const outputs = Array.isArray(result.outputs) ? result.outputs : [];
+      const failed = outputs.filter(output => output && output.result && output.result.status === 'error');
+      const skipped = outputs.filter(output => output && output.result && output.result.status === 'skipped');
+      if (outputs.length) lines.push(`- 步骤：共 ${outputs.length} 步，成功 ${outputs.filter(o => o.result && o.result.status === 'ok').length} 步，失败 ${failed.length} 步，跳过 ${skipped.length} 步`);
+      lines.push('');
+      for (const output of outputs) {
+        if (!output) continue;
+        const resultStatus = (output.result && output.result.status) || '';
+        const resultLabel = RESULT_STATUS_LABELS[resultStatus] || resultStatus || '未知';
+        lines.push(`### 第 ${Number(output.round) || 1} 轮 · ${output.title || skillName(output.skill_id || '')}（${resultLabel}）`, '');
+        if (output.note) lines.push(String(output.note).trim(), '');
+        const predictions = reportPredictions(output);
+        if (predictions.length) {
+          lines.push('#### 性能预测', '', ...predictions.map(line => `- ${line}`), '');
+          const flags = output.result && output.result.data;
+          if (!flags || flags.experiment_verified !== true) {
+            lines.push('> 模型预测，未经实验验证。以上结果不能替代同工艺、同标距的拉伸试验复核。', '');
+          }
+        }
+        const warnings = Array.isArray(output.result && output.result.warnings) ? output.result.warnings : [];
+        if (warnings.length) {
+          lines.push('#### 警告', '', ...warnings.map(warning => `- ${warning}`), '');
+        }
       }
-      const predictions = $$('.prediction-summary .prediction-item', node);
-      if (predictions.length) {
-        lines.push('', '### 性能预测', '');
-        predictions.forEach(item => {
-          const label = item.querySelector('dt')?.textContent || '';
-          const value = item.querySelector('dd')?.textContent || '';
-          lines.push(`- ${label}：${value}`);
-        });
-      }
-      const nextSteps = $$('.next-steps li', node).map(item => item.textContent);
-      if (nextSteps.length) {
-        lines.push('', '### 下一步建议', '');
-        nextSteps.forEach(step => lines.push(`- ${step}`));
-      }
+      if (result.conclusion) lines.push('### 结论', '', String(result.conclusion).trim(), '');
+      const nextSteps = Array.isArray(result.next_steps) ? result.next_steps : [];
+      if (nextSteps.length) lines.push('### 下一步建议', '', ...nextSteps.map(step => `- ${step}`), '');
       lines.push('');
     }
   }
+  if (!hasContent) return '';
   return `${lines.join('\n').replace(/\n{3,}/g, '\n\n').trim()}\n`;
 }
 
-function exportReport() {
+function buildSessionReport() {
+  return sessionReportMarkdown(state.sessionDetail || {title: $('#chat-title')?.textContent || '材料设计会话', timeline: state.timeline});
+}
+
+async function exportReport() {
+  if (state.sid) {
+    try {
+      const fresh = await api(`/api/sessions/${encodeURIComponent(state.sid)}`, undefined, {timeout: 15000});
+      if (fresh && state.sid === fresh.id) {
+        state.sessionDetail = fresh;
+        state.timeline = Array.isArray(fresh.timeline) ? fresh.timeline : state.timeline;
+      }
+    } catch (error) {
+      // 离线时导出当前已加载的模型。
+    }
+  }
   const markdown = buildSessionReport();
   if (!markdown.trim()) {
     showToast('暂无可导出的对话内容');
@@ -3684,8 +4264,53 @@ function bindEvents() {
       if (!panel) return;
       const collapsed = panel.classList.toggle('collapsed');
       toggleSkills.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      syncSkillsBackdrop();
     });
   }
+  const skillsClose = $('#skills-close');
+  if (skillsClose) {
+    skillsClose.addEventListener('click', () => {
+      const panel = $('#skills-panel');
+      const toggle = $('#toggle-skills');
+      if (panel) panel.classList.add('collapsed');
+      if (toggle) {
+        toggle.setAttribute('aria-expanded', 'false');
+        if (isMobileLayout()) toggle.focus();
+      }
+      syncSkillsBackdrop();
+    });
+  }
+  const skillsBackdrop = $('#skills-backdrop');
+  if (skillsBackdrop) skillsBackdrop.addEventListener('click', () => closeSkillsDrawerOnMobile(true));
+
+  const toolsMenu = document.querySelector('details.tools-menu');
+  if (toolsMenu) {
+    document.addEventListener('pointerdown', event => {
+      if (toolsMenu.open && !toolsMenu.contains(event.target)) toolsMenu.open = false;
+    });
+    toolsMenu.querySelector('.tools-menu-list')?.addEventListener('click', event => {
+      if (event.target.closest('button')) toolsMenu.open = false;
+    });
+  }
+
+  for (const selector of ['#goal-tensile', '#goal-yield', '#goal-elongation', '#scenario']) {
+    const input = $(selector);
+    if (!input) continue;
+    input.addEventListener('input', updateGoalChips);
+    input.addEventListener('change', updateGoalChips);
+  }
+
+  let wasMobileLayout = isMobileLayout();
+  window.addEventListener('resize', () => {
+    const mobile = isMobileLayout();
+    if (mobile && !wasMobileLayout) closeSkillsDrawerOnMobile(false);
+    wasMobileLayout = mobile;
+    syncSkillsBackdrop();
+    if (!mobile) {
+      const panel = $('#sessions-panel');
+      if (panel && panel.classList.contains('drawer-open')) closeSessionsDrawer(false);
+    }
+  });
 
   const skillSearch = $('#skill-search');
   if (skillSearch) {
@@ -3779,12 +4404,14 @@ function bindEvents() {
 async function init() {
   bindEvents();
   bindModelDialog();
-  if (typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 820px)').matches) {
+  if (isMobileLayout()) {
     const panel = $('#skills-panel');
     if (panel) panel.classList.add('collapsed');
     const toggle = $('#toggle-skills');
     if (toggle) toggle.setAttribute('aria-expanded', 'false');
   }
+  syncSkillsBackdrop();
+  updateGoalChips();
   renderWelcome();
   updatePromptMeta();
   await Promise.allSettled([loadSkills(), loadConfig(), loadSessions()]);
@@ -3814,12 +4441,20 @@ init();
 const graphColors={Literature:'#7c3aed',Knowledge:'#24684f',Material:'#2563eb',Property:'#e67e22',Value:'#dc2626',Process:'#0f9d8a',Node:'#64748b'};
 let graphState=null,graphFrame=0;
 function graphColor(kind){return graphColors[kind]||graphColors.Node}
-function graphRadius(node){return node.kind==='Literature'?11:node.kind==='Knowledge'?5:7}
+function graphRadius(node){
+    return (node.kind==='Literature'?5:2.5)+Math.min(4,Math.log1p(node.degree||0));
+}
 function graphResize(){
     const canvas=$('#graph-canvas'),stage=$('#graph-stage'),rect=stage.getBoundingClientRect(),dpr=Math.min(devicePixelRatio||1,2);
     canvas.width=Math.max(1,Math.round(rect.width*dpr));canvas.height=Math.max(1,Math.round(rect.height*dpr));
-    if(graphState){graphState.width=rect.width;graphState.height=rect.height;graphState.dpr=dpr;drawGraph()}
-    return {width:rect.width,height:rect.height,dpr};
+    if(graphState&&rect.width&&rect.height){
+        graphState.offsetX+=(rect.width-graphState.width)/2;
+        graphState.offsetY+=(rect.height-graphState.height)/2;
+        graphState.width=rect.width;graphState.height=rect.height;graphState.dpr=dpr;
+        if(!graphState.manualView)fitGraphView(graphState);
+        drawGraph();
+    }
+    return {width:rect.width||graphState?.width||640,height:rect.height||graphState?.height||480,dpr};
 }
 function graphWorldPoint(event){
     const rect=$('#graph-canvas').getBoundingClientRect(),s=graphState;
@@ -3851,58 +4486,105 @@ function drawGraph(){
     if(!graphState)return;const canvas=$('#graph-canvas'),ctx=canvas.getContext('2d'),s=graphState;
     ctx.setTransform(s.dpr,0,0,s.dpr,0,0);ctx.clearRect(0,0,s.width,s.height);
     ctx.save();ctx.translate(s.offsetX,s.offsetY);ctx.scale(s.scale,s.scale);
-    ctx.lineWidth=1/s.scale;ctx.strokeStyle='#9bada4aa';
-    for(const link of s.links){ctx.beginPath();ctx.moveTo(link.sourceNode.x,link.sourceNode.y);ctx.lineTo(link.targetNode.x,link.targetNode.y);ctx.stroke()}
+    const focus=s.selectedNode||s.hoverNode||s.dragNode;
+    const neighbors=new Set();
+    ctx.lineWidth=1/s.scale;
+    ctx.strokeStyle='#9bada442';
+    ctx.beginPath();
+    for(const link of s.links){
+        ctx.moveTo(link.sourceNode.x,link.sourceNode.y);
+        ctx.lineTo(link.targetNode.x,link.targetNode.y);
+    }
+    ctx.stroke();
+    if(focus||s.hoverLink){
+        ctx.beginPath();
+        for(const link of s.links){
+            if(link!==s.hoverLink&&link.sourceNode!==focus&&link.targetNode!==focus)continue;
+            neighbors.add(link.sourceNode);
+            neighbors.add(link.targetNode);
+            ctx.moveTo(link.sourceNode.x,link.sourceNode.y);
+            ctx.lineTo(link.targetNode.x,link.targetNode.y);
+        }
+        ctx.lineWidth=2/s.scale;
+        ctx.strokeStyle='#24624c';
+        ctx.stroke();
+    }
+    const labels=[];
     for(const node of s.nodes){
-        const selected=node===s.hoverNode||node===s.dragNode,r=graphRadius(node)+(selected?2:0);
+        const selected=node===focus,r=graphRadius(node)+(selected?2:0);
+        ctx.globalAlpha=focus&&!selected&&!neighbors.has(node)?0.3:1;
         ctx.beginPath();ctx.arc(node.x,node.y,r,0,Math.PI*2);ctx.fillStyle=graphColor(node.kind);ctx.fill();
         if(selected){ctx.lineWidth=2/s.scale;ctx.strokeStyle='#102c24';ctx.stroke()}
-        const labelVisible=selected||node.kind==='Literature'||(s.scale>.82&&['Material','Property','Process'].includes(node.kind));
-        if(labelVisible){const label=node.label.length>24?node.label.slice(0,23)+'…':node.label;ctx.font=`${Math.max(9,11/s.scale)}px sans-serif`;ctx.fillStyle='#263b33';ctx.fillText(label,node.x+r+4/s.scale,node.y+4/s.scale)}
+        if(selected||neighbors.has(node)&&s.scale>=1.4||!focus&&(s.nodes.length<=28||s.scale>=2)){
+            labels.push({node,r,selected});
+        }
     }
-    if(s.hoverLink&&!s.hoverNode){const l=s.hoverLink;ctx.lineWidth=3/s.scale;ctx.strokeStyle='#153d31';ctx.beginPath();ctx.moveTo(l.sourceNode.x,l.sourceNode.y);ctx.lineTo(l.targetNode.x,l.targetNode.y);ctx.stroke()}
+    ctx.globalAlpha=1;
+    ctx.font=`${11/s.scale}px sans-serif`;
+    ctx.fillStyle='#263b33';
+    const boxes=[];
+    for(const {node,r,selected} of labels.sort((a,b)=>Number(b.selected)-Number(a.selected))){
+        const label=node.label.length>24?node.label.slice(0,23)+'…':node.label;
+        const x=node.x+r+4/s.scale,y=node.y+4/s.scale,w=ctx.measureText(label).width,h=13/s.scale;
+        if(!selected&&boxes.some(box=>x<box.x+box.w&&x+w>box.x&&y-h<box.y&&y>box.y-box.h))continue;
+        ctx.fillText(label,x,y);
+        boxes.push({x,y,w,h});
+    }
     ctx.restore();
 }
+function fitGraphView(s){
+    if(!s.nodes.length)return;
+    const {minX,minY,maxX,maxY}=graphBounds(s.nodes);
+    const padding=Math.min(42,s.width/8,s.height/8);
+    s.scale=Math.min(1.2,(s.width-2*padding)/Math.max(1,maxX-minX),
+                         (s.height-2*padding)/Math.max(1,maxY-minY));
+    s.offsetX=(s.width-(minX+maxX)*s.scale)/2;
+    s.offsetY=(s.height-(minY+maxY)*s.scale)/2;
+}
 function graphPhysics(){
-    const s=graphState;if(!s||s.steps<=0){graphFrame=0;drawGraph();return}
-    for(let pass=0;pass<2;pass++){
-        const nodes=s.nodes;
-        for(let i=0;i<nodes.length;i++)for(let j=i+1;j<nodes.length;j++){
-            const a=nodes[i],b=nodes[j],dx=b.x-a.x,dy=b.y-a.y,d2=Math.max(100,dx*dx+dy*dy),d=Math.sqrt(d2),force=850/d2,nx=dx/d,ny=dy/d;
-            a.vx-=nx*force;a.vy-=ny*force;b.vx+=nx*force;b.vy+=ny*force;
-        }
-        for(const link of s.links){const a=link.sourceNode,b=link.targetNode,dx=b.x-a.x,dy=b.y-a.y,d=Math.max(1,Math.hypot(dx,dy)),force=(d-72)*.008,nx=dx/d,ny=dy/d;a.vx+=nx*force;a.vy+=ny*force;b.vx-=nx*force;b.vy-=ny*force}
-        for(const n of nodes){
-            if(n===s.dragNode){n.vx=n.vy=0;continue}
-            n.vx+=(s.width/2-n.x)*.0008;n.vy+=(s.height/2-n.y)*.0008;n.vx*=.82;n.vy*=.82;n.x=Math.max(20,Math.min(s.width-20,n.x+n.vx));n.y=Math.max(20,Math.min(s.height-20,n.y+n.vy));
-        }
+    const s=graphState;
+    if(!s||s.steps<=0){graphFrame=0;return}
+    for(let pass=0;pass<2&&s.steps>0;pass++){
+        tickGraphLayout(s.activeComponents,s.dragNode,Math.min(1,s.steps/120));
+        s.steps--;
     }
-    s.steps-=2;drawGraph();graphFrame=requestAnimationFrame(graphPhysics);
+    if(!s.steps&&!s.manualView){
+        packGraphComponents(s.components,s.width/s.height);
+        fitGraphView(s);
+    }
+    drawGraph();
+    graphFrame=s.steps?requestAnimationFrame(graphPhysics):0;
 }
+
 function renderKnowledgeGraph(data){
-    cancelAnimationFrame(graphFrame);const size=graphResize(),nodes=data.nodes.map((node,index)=>({...node,x:size.width/2+Math.cos(index*2.399)*Math.min(size.width,size.height)*(.12+.35*(index/Math.max(1,data.nodes.length))),y:size.height/2+Math.sin(index*2.399)*Math.min(size.width,size.height)*(.12+.35*(index/Math.max(1,data.nodes.length))),vx:0,vy:0})),byId=new Map(nodes.map(node=>[node.id,node]));
+    cancelAnimationFrame(graphFrame);
+    const size=graphResize();
+    const nodes=data.nodes.map(node=>({...node}));
+    const byId=new Map(nodes.map(node=>[node.id,node]));
     const links=data.links.map(link=>({...link,sourceNode:byId.get(link.source),targetNode:byId.get(link.target)})).filter(link=>link.sourceNode&&link.targetNode);
-    graphState={nodes,links,width:size.width,height:size.height,dpr:size.dpr,scale:1,offsetX:0,offsetY:0,steps:220,hoverNode:null,hoverLink:null,dragNode:null,panning:false,lastX:0,lastY:0};
+    const components=buildGraphLayout(nodes,links,size.width/size.height);
+    const activeComponents=components.filter(component=>component.links.length);
+    graphState={nodes,links,components,activeComponents,...size,scale:1,offsetX:0,offsetY:0,
+        steps:activeComponents.length?120:0,manualView:false,selectedNode:null,hoverNode:null,
+        hoverLink:null,dragNode:null,panning:false,lastX:0,lastY:0};
+    fitGraphView(graphState);
     const legend=$('#graph-legend');legend.replaceChildren();for(const [kind,count] of Object.entries(data.stats||{})){const item=document.createElement('span'),dot=document.createElement('i');dot.style.background=graphColor(kind);item.append(dot,document.createTextNode(`${kind} ${count}`));legend.append(item)}
-    $('#graph-empty').hidden=nodes.length>0;$('#graph-status').textContent=`显示 ${nodes.length} 个节点、${links.length} 条关系${data.truncated?(data.total_relationships!=null?`（共 ${data.total_relationships} 条，已限制显示）`:'（已达到显示条数上限）'):''}`;
-    graphFrame=requestAnimationFrame(graphPhysics);
+    $('#graph-empty').textContent=data.filtered?'当前快照中没有匹配的节点。':'知识图谱中还没有可显示的数据。';
+    $('#graph-empty').hidden=nodes.length>0;$('#graph-status').textContent=`显示 ${nodes.length} 个节点、${links.length} 条关系${data.truncated?(data.total_relationships!=null?`（共 ${data.total_relationships} 条，已限制显示）`:'（按文献保留代表性关系）'):''}`;
+    drawGraph();
+    graphFrame=graphState.steps?requestAnimationFrame(graphPhysics):0;
 }
-async function loadKnowledgeGraph(){
-    $('#graph-status').textContent='正在读取 Neo4j 图谱…';$('#graph-empty').hidden=true;$('#graph-refresh').disabled=true;
-    try{renderKnowledgeGraph(await api('/api/knowledge-graph?limit=1000'))}catch(e){graphState=null;$('#graph-status').textContent=e.message;$('#graph-empty').textContent='图谱加载失败，请确认 Neo4j 已启动。';$('#graph-empty').hidden=false}finally{$('#graph-refresh').disabled=false}
-}
-$('#knowledge-graph').onclick=()=>{$('#graph-dialog').showModal();requestAnimationFrame(loadKnowledgeGraph)};
-$('#graph-refresh').onclick=loadKnowledgeGraph;
+$('#knowledge-graph').onclick=()=>$('#graph-dialog').showModal();
 $('#graph-close').onclick=()=>$('#graph-dialog').close();
 $('#graph-dialog').addEventListener('close',()=>{cancelAnimationFrame(graphFrame);graphFrame=0;$('#graph-tooltip').hidden=true});
 $('#graph-canvas').addEventListener('pointerdown',event=>{if(!graphState)return;const point=graphWorldPoint(event),node=graphNodeAt(point);event.currentTarget.setPointerCapture(event.pointerId);graphState.dragNode=node;graphState.panning=!node;graphState.lastX=point.screenX;graphState.lastY=point.screenY;event.currentTarget.classList.add('dragging')});
 $('#graph-canvas').addEventListener('pointermove',event=>{
     if(!graphState)return;const point=graphWorldPoint(event),s=graphState;
-    if(s.dragNode){s.dragNode.x=point.x;s.dragNode.y=point.y;s.dragNode.vx=s.dragNode.vy=0;s.steps=Math.max(s.steps,30)}
-    else if(s.panning){s.offsetX+=point.screenX-s.lastX;s.offsetY+=point.screenY-s.lastY;s.lastX=point.screenX;s.lastY=point.screenY}
+    if(s.dragNode){s.manualView=true;s.activeComponents=[s.dragNode.component];s.dragNode.x=point.x;s.dragNode.y=point.y;s.dragNode.vx=s.dragNode.vy=0;s.steps=Math.max(s.steps,30);if(!graphFrame)graphFrame=requestAnimationFrame(graphPhysics)}
+    else if(s.panning){s.manualView=true;s.offsetX+=point.screenX-s.lastX;s.offsetY+=point.screenY-s.lastY;s.lastX=point.screenX;s.lastY=point.screenY}
     else{s.hoverNode=graphNodeAt(point);s.hoverLink=s.hoverNode?null:graphLinkAt(point);showGraphTooltip(s.hoverNode||s.hoverLink,point)}drawGraph();
 });
 function finishGraphPointer(event){if(!graphState)return;graphState.dragNode=null;graphState.panning=false;event.currentTarget.classList.remove('dragging')}
 $('#graph-canvas').addEventListener('pointerup',finishGraphPointer);$('#graph-canvas').addEventListener('pointercancel',finishGraphPointer);$('#graph-canvas').addEventListener('pointerleave',event=>{if(graphState&&!graphState.panning&&!graphState.dragNode){graphState.hoverNode=graphState.hoverLink=null;showGraphTooltip(null,event);drawGraph()}});
-$('#graph-canvas').addEventListener('wheel',event=>{if(!graphState)return;event.preventDefault();const point=graphWorldPoint(event),old=graphState.scale,next=Math.max(.35,Math.min(3,old*Math.exp(-event.deltaY*.001)));graphState.offsetX=point.screenX-point.x*next;graphState.offsetY=point.screenY-point.y*next;graphState.scale=next;drawGraph()},{passive:false});
+$('#graph-canvas').addEventListener('wheel',event=>{if(!graphState)return;event.preventDefault();const point=graphWorldPoint(event),old=graphState.scale,next=Math.max(Math.min(old,.05),Math.min(4,old*Math.exp(-event.deltaY*.001)));graphState.manualView=true;graphState.offsetX=point.screenX-point.x*next;graphState.offsetY=point.screenY-point.y*next;graphState.scale=next;drawGraph()},{passive:false});
 window.addEventListener('resize',()=>{if(graphState&&$('#graph-dialog').open)graphResize()});

@@ -52,19 +52,44 @@ function prepareGraphFilters(data){fillSelect(wb('#graph-paper-filter'),uniqueSo
 function filteredGraph(){
   if(!graphRaw)return {nodes:[],links:[],stats:{}};
   const query=wb('#graph-search').value.trim().toLowerCase(),paper=wb('#graph-paper-filter').value,kind=wb('#graph-kind-filter').value,relation=wb('#graph-relation-filter').value;
-  let nodes=graphRaw.nodes.filter(node=>(!query||`${node.label} ${node.paper_id||''}`.toLowerCase().includes(query))&&(!paper||node.paper_id===paper)&&(!kind||node.kind===kind));
-  const ids=new Set(nodes.map(n=>n.id));let links=graphRaw.links.filter(link=>ids.has(link.source)&&ids.has(link.target)&&(!relation||link.type===relation));
-  if(relation){const linked=new Set(links.flatMap(link=>[link.source,link.target]));nodes=nodes.filter(node=>linked.has(node.id))}
+  const filtered=Boolean(query||paper||kind||relation);
+  const matching=new Set(graphRaw.nodes.filter(node=>
+    (!query||`${node.label} ${node.paper_id||''}`.toLowerCase().includes(query))&&
+    (!paper||node.paper_id===paper)&&(!kind||node.kind===kind)
+  ).map(node=>node.id));
+  const links=graphRaw.links.filter(link=>
+    (matching.has(link.source)||matching.has(link.target))&&(!relation||link.type===relation));
+  const linked=new Set(links.flatMap(link=>[link.source,link.target]));
+  const nodes=graphRaw.nodes.filter(node=>linked.has(node.id)||(!relation&&matching.has(node.id)));
   const stats={};for(const node of nodes)stats[node.kind]=(stats[node.kind]||0)+1;
-  return {nodes,links,stats,truncated:graphRaw.truncated,total_relationships:graphRaw.total_relationships};
+  return {nodes,links,stats,filtered,truncated:graphRaw.truncated,total_relationships:graphRaw.total_relationships};
 }
-function applyGraphFilters(){currentGraphData=filteredGraph();originalRenderKnowledgeGraph(currentGraphData)}
+function clearGraphDetail(){
+  const panel=wb('#graph-detail');
+  const title=document.createElement('h3');
+  title.textContent='节点详情';
+  const hint=document.createElement('p');
+  hint.textContent='点击节点查看类型、内容和来源文献。';
+  panel.replaceChildren(title,hint);
+}
+function applyGraphFilters(){
+  currentGraphData=filteredGraph();
+  clearGraphDetail();
+  originalRenderKnowledgeGraph(currentGraphData);
+}
 renderKnowledgeGraph=data=>{graphRaw=data;prepareGraphFilters(data);applyGraphFilters()};
 for(const id of ['#graph-search','#graph-paper-filter','#graph-kind-filter','#graph-relation-filter'])wb(id).addEventListener(id==='#graph-search'?'input':'change',applyGraphFilters);
 wb('#graph-reset').onclick=()=>{wb('#graph-search').value='';wb('#graph-paper-filter').value='';wb('#graph-kind-filter').value='';wb('#graph-relation-filter').value='';applyGraphFilters()};
 wb('#graph-export').onclick=()=>currentGraphData&&downloadJson('knowledge-graph.json',currentGraphData);
-function showGraphDetail(node){const panel=wb('#graph-detail');panel.replaceChildren();const title=document.createElement('h3');title.textContent=node.label||node.kind;const pre=document.createElement('pre');pre.textContent=jsonText(node);panel.append(title,pre);if(node.paper_id){const button=document.createElement('button');button.type='button';button.textContent='在论文库中打开';button.onclick=()=>openPaperInLibrary(node.paper_id);panel.append(button)}}
-wb('#graph-canvas').addEventListener('click',event=>{if(!graphState)return;const node=graphNodeAt(graphWorldPoint(event));if(node)showGraphDetail(node)});
+function showGraphDetail(node){const panel=wb('#graph-detail');panel.replaceChildren();const title=document.createElement('h3');title.textContent=node.label||node.kind;const pre=document.createElement('pre');pre.textContent=jsonText({id:node.id,kind:node.kind,paper_id:node.paper_id,neighbors:node.degree});panel.append(title,pre);if(node.paper_id){const button=document.createElement('button');button.type='button';button.textContent='在论文库中打开';button.onclick=()=>openPaperInLibrary(node.paper_id);panel.append(button)}}
+wb('#graph-canvas').addEventListener('click',event=>{
+  if(!graphState)return;
+  const node=graphNodeAt(graphWorldPoint(event));
+  graphState.selectedNode=node;
+  if(node)showGraphDetail(node);
+  else clearGraphDetail();
+  drawGraph();
+});
 
 // ------------------------------ Workbench tabs ------------------------------
 function activateWorkbenchTab(id){document.querySelectorAll('[data-workbench-tab]').forEach(button=>button.classList.toggle('active',button.dataset.workbenchTab===id));document.querySelectorAll('.workbench-tab').forEach(section=>section.classList.toggle('active',section.id===id));if(id==='graph-library')loadPaperLibrary();if(id==='graph-maintenance')loadWorkbenchStatus();if(id==='graph-view'&&graphState)requestAnimationFrame(graphResize)}
@@ -73,7 +98,7 @@ document.querySelectorAll('[data-workbench-tab]').forEach(button=>button.onclick
 // ------------------------------ Direct graph Q&A ------------------------------
 wb('#kg-query-form').onsubmit=async event=>{
   event.preventDefault();const form=event.currentTarget;setFormBusy(form,true);showFeedback('#kg-query-feedback','正在检索知识图谱并生成回答…');wb('#kg-answer').replaceChildren();
-  try{const result=await api('/api/workbench/knowledge-graph/query',{question:wb('#kg-question').value.trim(),top_k:Number(wb('#kg-top-k').value)});showFeedback('#kg-query-feedback',`召回 ${result.retrieved} 条 · ${result.method} · 关键词：${(result.keywords||[]).join('、')}`);const answer=document.createElement('article');answer.textContent=result.answer;wb('#kg-answer').append(answer);if(result.sources?.length){const list=document.createElement('ul');for(const source of result.sources){const li=document.createElement('li');li.textContent=`[来源 ${source.index}] ${source.title} (${source.paper_id})`;list.append(li)}wb('#kg-answer').append(list)}const details=document.createElement('details'),summary=document.createElement('summary'),pre=document.createElement('pre');summary.textContent='查看原始检索上下文';pre.textContent=result.context||'（无）';details.append(summary,pre);wb('#kg-answer').append(details)}catch(e){showFeedback('#kg-query-feedback',e.message,true)}finally{setFormBusy(form,false)}
+  try{const result=await api('/api/workbench/knowledge-graph/query',{question:wb('#kg-question').value.trim(),top_k:Number(wb('#kg-top-k').value)},{timeout:60000});showFeedback('#kg-query-feedback',`召回 ${result.retrieved} 条 · ${result.method} · 关键词：${(result.keywords||[]).join('、')}`);const answer=document.createElement('article');answer.textContent=result.answer;wb('#kg-answer').append(answer);for(const warning of result.warnings||[]){const note=document.createElement('p');note.className='warning-text';note.textContent=warning;wb('#kg-answer').append(note)}if(result.sources?.length){const list=document.createElement('ul');for(const source of result.sources){const li=document.createElement('li');li.textContent=`[来源 ${source.index}] ${source.title} (${source.paper_id})`;list.append(li)}wb('#kg-answer').append(list)}const details=document.createElement('details'),summary=document.createElement('summary'),pre=document.createElement('pre');summary.textContent='查看原始检索上下文';pre.textContent=result.context||'（无）';details.append(summary,pre);wb('#kg-answer').append(details)}catch(e){showFeedback('#kg-query-feedback',e.message,true)}finally{setFormBusy(form,false)}
 };
 
 // ------------------------------ Upload, parse, edit and build ------------------------------
@@ -85,7 +110,7 @@ wb('#paper-parse-form').onsubmit=async event=>{
 async function saveCurrentPaper(){const pid=wb('#paper-id').value.trim(),markdown=wb('#paper-markdown').value;if(!pid||!markdown.trim())throw Error('请先填写 Paper ID 并解析或输入 Markdown');return api('/api/workbench/papers/save',{paper_id:pid,markdown})}
 wb('#paper-save').onclick=async()=>{showFeedback('#paper-feedback','正在保存…');try{const result=await saveCurrentPaper();activePaperId=result.paper_id;showFeedback('#paper-feedback',`已保存 ${result.paper_id}，共 ${result.characters} 字符`)}catch(e){showFeedback('#paper-feedback',e.message,true)}};
 async function buildCurrentPaper(backend){const pid=wb('#paper-id').value.trim(),markdown=wb('#paper-markdown').value,title=wb('#paper-title').value.trim()||pid;if(!pid||!markdown.trim())throw Error('请先填写 Paper ID 并准备 Markdown');return api('/api/workbench/knowledge-graph/build',{paper_id:pid,markdown,title,backend})}
-async function runBuild(backend,button){button.disabled=true;showFeedback('#paper-feedback',backend==='graphrag'?'正在用 GraphRAG 建图…':'正在抽取知识并写入 Neo4j…');try{const result=await buildCurrentPaper(backend);wb('#paper-build-result').textContent=jsonText(result);showFeedback('#paper-feedback','知识图谱构建完成');await loadPaperLibrary();if(wb('#graph-view').classList.contains('active'))loadKnowledgeGraph()}catch(e){showFeedback('#paper-feedback',e.message,true);wb('#paper-build-result').textContent=e.message}finally{button.disabled=false}}
+async function runBuild(backend,button){button.disabled=true;showFeedback('#paper-feedback',backend==='graphrag'?'正在用 GraphRAG 建图…':'正在抽取知识并写入 Neo4j…');try{const result=await buildCurrentPaper(backend);wb('#paper-build-result').textContent=jsonText(result);showFeedback('#paper-feedback','知识图谱构建完成');await loadPaperLibrary();loadNavPerspectives()}catch(e){showFeedback('#paper-feedback',e.message,true);wb('#paper-build-result').textContent=e.message}finally{button.disabled=false}}
 wb('#paper-build').onclick=event=>runBuild('native',event.currentTarget);wb('#paper-graphrag').onclick=event=>runBuild('graphrag',event.currentTarget);
 
 // ------------------------------ Paper library ------------------------------
@@ -113,26 +138,47 @@ async function loadWorkbenchStatus(){
 }
 wb('#workbench-status-refresh').onclick=loadWorkbenchStatus;
 wb('#graph-indexes').onclick=async event=>{event.currentTarget.disabled=true;try{wb('#workbench-status-output').textContent=jsonText(await api('/api/workbench/knowledge-graph/indexes',{}))}catch(e){wb('#workbench-status-output').textContent=e.message}finally{event.currentTarget.disabled=false}};
-wb('#sync-form').onsubmit=async event=>{event.preventDefault();const form=event.currentTarget;setFormBusy(form,true);wb('#sync-result').textContent='正在执行…';try{const raw=wb('#sync-limit').value;const result=await api('/api/workbench/knowledge-graph/sync',{limit:raw===''?null:Number(raw),force:wb('#sync-force').checked,dry_run:wb('#sync-dry').checked});wb('#sync-result').textContent=jsonText(result);if(!wb('#sync-dry').checked)loadKnowledgeGraph()}catch(e){wb('#sync-result').textContent=e.message}finally{setFormBusy(form,false)}};
+wb('#sync-form').onsubmit=async event=>{event.preventDefault();const form=event.currentTarget;setFormBusy(form,true);wb('#sync-result').textContent='正在执行…';try{const raw=wb('#sync-limit').value;const result=await api('/api/workbench/knowledge-graph/sync',{limit:raw===''?null:Number(raw),force:wb('#sync-force').checked,dry_run:wb('#sync-dry').checked});wb('#sync-result').textContent=jsonText(result);if(!wb('#sync-dry').checked){clearGeneratedGraph();loadNavPerspectives()}}catch(e){wb('#sync-result').textContent=e.message}finally{setFormBusy(form,false)}};
 
 // Extend existing graph open behavior without changing the Skill implementation.
 const originalGraphOpen=wb('#knowledge-graph').onclick;
-wb('#knowledge-graph').onclick=event=>{activateWorkbenchTab('graph-view');originalGraphOpen(event);loadPaperLibrary();loadWorkbenchStatus();loadNavPerspectives()};
+wb('#knowledge-graph').onclick=event=>{activateWorkbenchTab('graph-view');originalGraphOpen(event);clearGeneratedGraph();loadNavPerspectives()};
 
 // ------------------------------ Multi-perspective navigation ------------------------------
-let navDrawSeq=0;
+let navDrawSeq=0,navSelectionSeq=0,navDrawing=false;
 function inlineFeedback(selector,text,error=false){const el=wb(selector);el.textContent=text||'';el.classList.toggle('error',error)}
 function resetNavSelect(select,placeholder){
   select.replaceChildren(new Option(placeholder,''));
   select.disabled=true;
 }
-function setNavActionsEnabled(){
-  const hasPapers=Boolean(wb('#nav-papers').value);
-  wb('#nav-draw').disabled=!hasPapers;
-  wb('#nav-select-all').disabled=!hasPapers;
-  wb('#nav-clear').disabled=!hasPapers;
+function graphScope(){
+  return {
+    perspective:wb('#nav-perspective').value||null,
+    direction:wb('#nav-direction').value||null,
+    paper_ids:selectedNavPapers(),
+  };
 }
+function clearGeneratedGraph(){
+  navDrawSeq++;
+  navDrawing=false;
+  renderKnowledgeGraph({nodes:[],links:[],stats:{}});
+  wb('#graph-status').textContent='选择生成范围后，可查看文献知识图谱。';
+  wb('#graph-empty').textContent='尚未生成图谱。';
+  wb('#graph-export').disabled=true;
+  setNavActionsEnabled();
+}
+function setNavActionsEnabled(){
+  const paperSelect=wb('#nav-papers');
+  const scope=graphScope();
+  const draw=wb('#nav-draw');
+  draw.disabled=navDrawing;
+  draw.textContent=scope.paper_ids.length?    `生成所选 ${scope.paper_ids.length} 篇文献图谱`:    scope.perspective||scope.direction?'生成当前范围图谱':'生成全部文献图谱';
+  wb('#nav-select-all').disabled=paperSelect.disabled||!paperSelect.options.length;
+  wb('#nav-clear').disabled=scope.paper_ids.length===0;
+}
+
 async function loadNavPerspectives(){
+  const seq=++navSelectionSeq;
   const perspectiveSelect=wb('#nav-perspective'),directionSelect=wb('#nav-direction');
   const currentPerspective=perspectiveSelect.value;
   inlineFeedback('#nav-feedback','');
@@ -142,15 +188,18 @@ async function loadNavPerspectives(){
   setNavActionsEnabled();
   try{
     const result=await api('/api/workbench/knowledge-graph/navigation/perspectives');
+    if(seq!==navSelectionSeq)return;
     const perspectives=result.perspectives||[];
     perspectiveSelect.replaceChildren(new Option(perspectives.length?'请选择视角':'暂无可用视角',''));
     for(const item of perspectives)perspectiveSelect.append(new Option(item,item));
     perspectiveSelect.disabled=perspectives.length===0;
     if(currentPerspective&&perspectives.includes(currentPerspective)){perspectiveSelect.value=currentPerspective;await loadNavDirections()}
     else if(!perspectives.length)inlineFeedback('#nav-feedback','暂无已标注视角的文献，请先构建知识图谱。');
-  }catch(e){resetNavSelect(perspectiveSelect,'加载失败');inlineFeedback('#nav-feedback',e.message,true)}
+  }catch(e){if(seq===navSelectionSeq){resetNavSelect(perspectiveSelect,'加载失败');inlineFeedback('#nav-feedback',e.message,true)}}
 }
 async function loadNavDirections(){
+  const seq=++navSelectionSeq;
+  clearGeneratedGraph();
   const perspective=wb('#nav-perspective').value;
   const directionSelect=wb('#nav-direction');
   const currentDirection=directionSelect.value;
@@ -161,15 +210,18 @@ async function loadNavDirections(){
   if(!perspective){directionSelect.replaceChildren(new Option('请先选择视角',''));return}
   try{
     const result=await api(`/api/workbench/knowledge-graph/navigation/directions?perspective=${encodeURIComponent(perspective)}`);
+    if(seq!==navSelectionSeq)return;
     const directions=result.directions||[];
     directionSelect.replaceChildren(new Option(directions.length?'请选择研究方向':'该视角下暂无研究方向',''));
     for(const item of directions)directionSelect.append(new Option(item,item));
     directionSelect.disabled=directions.length===0;
     if(!directions.length)inlineFeedback('#nav-feedback',`【${perspective}】视角下暂无研究方向。`);
     else if(currentDirection&&directions.includes(currentDirection)){directionSelect.value=currentDirection;await loadNavPapers()}
-  }catch(e){resetNavSelect(directionSelect,'加载失败');inlineFeedback('#nav-feedback',e.message,true)}
+  }catch(e){if(seq===navSelectionSeq){resetNavSelect(directionSelect,'加载失败');inlineFeedback('#nav-feedback',e.message,true)}}
 }
 async function loadNavPapers(){
+  const seq=++navSelectionSeq;
+  clearGeneratedGraph();
   const direction=wb('#nav-direction').value;
   const paperSelect=wb('#nav-papers');
   resetNavSelect(paperSelect,'正在加载文献…');
@@ -177,36 +229,54 @@ async function loadNavPapers(){
   inlineFeedback('#nav-feedback','');
   if(!direction){paperSelect.replaceChildren();return}
   try{
-    const result=await api(`/api/workbench/knowledge-graph/navigation/papers?direction=${encodeURIComponent(direction)}`);
+    const result=await api(`/api/workbench/knowledge-graph/navigation/papers?direction=${encodeURIComponent(direction)}&perspective=${encodeURIComponent(wb('#nav-perspective').value)}`);
+    if(seq!==navSelectionSeq)return;
     const papers=result.papers||[];
     paperSelect.replaceChildren();
-    for(const paper of papers)paperSelect.append(new Option(`${paper.paper_id} · ${paper.title}`,paper.paper_id,true,true));
+    for(const paper of papers)paperSelect.append(new Option(`${paper.paper_id} · ${paper.title}`,paper.paper_id));
     paperSelect.size=Math.min(Math.max(papers.length,2),6);
     paperSelect.disabled=papers.length===0;
     setNavActionsEnabled();
     inlineFeedback('#nav-feedback',papers.length?`在【${direction}】方向下，共找到 ${papers.length} 篇文献`:'该方向下暂无文献。');
-  }catch(e){resetNavSelect(paperSelect,'加载失败');inlineFeedback('#nav-feedback',e.message,true)}
+  }catch(e){if(seq===navSelectionSeq){resetNavSelect(paperSelect,'加载失败');inlineFeedback('#nav-feedback',e.message,true)}}
 }
 function selectedNavPapers(){return [...wb('#nav-papers').selectedOptions].map(option=>option.value)}
 async function drawNavSubgraph(){
-  const paperIds=selectedNavPapers();
-  if(!paperIds.length){inlineFeedback('#nav-feedback','请至少选择一篇文献。',true);return}
-  const seq=++navDrawSeq,button=wb('#nav-draw');
-  button.disabled=true;
-  inlineFeedback('#nav-feedback',`正在绘制 ${paperIds.length} 篇文献的聚合知识图谱…`);
+  const scope=graphScope();
+  clearGeneratedGraph();
+  const seq=navDrawSeq;
+  navDrawing=true;
+  setNavActionsEnabled();
+  wb('#graph-empty').textContent='正在生成文献知识图谱…';
+  inlineFeedback('#nav-feedback','正在读取文献及图谱关系…');
   try{
-    const data=await api('/api/workbench/knowledge-graph/navigation/subgraph',{paper_ids:paperIds,limit:1000});
-    if(seq!==navDrawSeq)return;
-    wb('#graph-search').value='';wb('#graph-paper-filter').value='';wb('#graph-kind-filter').value='';wb('#graph-relation-filter').value='';
+    const data=await api('/api/workbench/knowledge-graph/navigation/subgraph',{...scope,limit:1000},{timeout:25000});
+    if(seq!==navDrawSeq||!wb('#graph-dialog').open)return;
     renderKnowledgeGraph(data);
-    const direction=wb('#nav-direction').value;
-    inlineFeedback('#nav-feedback',`已绘制【${direction}】方向下 ${paperIds.length} 篇文献的聚合图谱`);
-  }catch(e){if(seq===navDrawSeq)inlineFeedback('#nav-feedback',e.message,true)}
-  finally{if(seq===navDrawSeq)setNavActionsEnabled()}
+    const count=data.paper_ids.length;
+    wb('#graph-export').disabled=!count;
+    if(!count)wb('#graph-empty').textContent='当前筛选范围没有文献。';
+    inlineFeedback('#nav-feedback',count?`已纳入 ${count} 篇文献`:'当前筛选范围没有文献。');
+  }catch(e){
+    if(seq!==navDrawSeq)return;
+    wb('#graph-empty').textContent='图谱生成失败。';
+    inlineFeedback('#nav-feedback',e.message,true);
+  }finally{if(seq===navDrawSeq){navDrawing=false;setNavActionsEnabled()}}
+}
+function changeNavPaperSelection(){
+  clearGeneratedGraph();
+  inlineFeedback('#nav-feedback','');
 }
 wb('#nav-perspective').onchange=loadNavDirections;
 wb('#nav-direction').onchange=loadNavPapers;
-wb('#nav-papers').onchange=setNavActionsEnabled;
-wb('#nav-select-all').onclick=()=>{for(const option of wb('#nav-papers').options)option.selected=true;setNavActionsEnabled()};
-wb('#nav-clear').onclick=()=>{for(const option of wb('#nav-papers').options)option.selected=false;setNavActionsEnabled()};
+wb('#nav-papers').onchange=changeNavPaperSelection;
+wb('#nav-select-all').onclick=()=>{
+  for(const option of wb('#nav-papers').options)option.selected=true;
+  changeNavPaperSelection();
+};
+wb('#nav-clear').onclick=()=>{
+  for(const option of wb('#nav-papers').options)option.selected=false;
+  changeNavPaperSelection();
+};
 wb('#nav-draw').onclick=drawNavSubgraph;
+wb('#graph-dialog').addEventListener('close',()=>{navDrawSeq++;navSelectionSeq++});

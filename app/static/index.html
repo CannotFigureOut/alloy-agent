@@ -5,13 +5,13 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="color-scheme" content="light">
   <title>AlloyPilot · 材料设计智能体</title>
-  <link rel="stylesheet" href="/static/style.css?v=9">
+  <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
   <div id="sr-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <header class="topbar">
     <div class="brand">
-      <span class="brand-mark" aria-hidden="true">◈</span>
+      <span class="brand-mark" role="img" aria-label="AlloyPilot 标志">◈</span>
       <div>
         <strong>AlloyPilot</strong>
         <small>材料设计智能体工作台</small>
@@ -19,12 +19,17 @@
     </div>
     <span id="mode-badge" class="pill" title="当前运行模式">加载中…</span>
     <nav class="topbar-actions" aria-label="工作台操作">
-      <button id="toggle-sessions" class="ghost drawer-toggle" type="button" aria-controls="sessions-panel" aria-expanded="false">会话列表</button>
-      <button id="toggle-skills" class="ghost" type="button" aria-controls="skills-panel" aria-expanded="true">Skill 目录</button>
-      <button id="literature-search" class="ghost" type="button">智能检索</button>
-      <button id="knowledge-graph" class="ghost" type="button">知识图谱</button>
+      <button id="toggle-sessions" class="ghost drawer-toggle" type="button" aria-controls="sessions-panel" aria-expanded="false">会话</button>
+      <button id="toggle-skills" class="ghost" type="button" aria-controls="skills-panel" aria-expanded="true">能力</button>
+      <details class="tools-menu">
+        <summary class="ghost">工具</summary>
+        <div class="tools-menu-list">
+          <button id="literature-search" type="button">智能检索</button>
+          <button id="knowledge-graph" type="button">知识图谱</button>
+        </div>
+      </details>
       <button id="model-settings" class="ghost" type="button">模型设置</button>
-      <button id="new-chat" class="primary" type="button">新建对话</button>
+      <button id="new-chat" class="primary" type="button">新对话</button>
     </nav>
   </header>
 
@@ -49,7 +54,7 @@
       </div>
       <div id="banners" class="banners" aria-live="polite"></div>
       <div class="messages-wrap">
-        <div id="messages" class="messages"></div>
+        <div id="messages" class="messages" role="log" aria-live="polite" aria-relevant="additions text" aria-label="对话内容"></div>
         <button type="button" id="new-messages" class="new-messages" hidden>有新内容 ↓</button>
       </div>
       <div class="composer-wrap">
@@ -78,8 +83,9 @@
                 <input id="goal-elongation" type="number" min="1" max="100" step="0.5" placeholder="默认 12" inputmode="decimal">
               </label>
             </div>
-            <p class="params-hint">留空的指标会使用默认目标值（320 MPa / 180 MPa / 12%）。这些参数会随提问一起发送，帮助智能体理解约束。</p>
+            <p class="params-hint">只有填写的指标会覆盖默认值（320 MPa / 180 MPa / 12%）；全部留空时沿用默认目标。</p>
           </details>
+          <div id="active-goals" class="active-goals" hidden></div>
           <div class="composer-foot">
             <small id="status" class="hint">空闲 · 可继续提问</small>
             <span id="char-count" class="char-count" aria-hidden="true">0/6000</span>
@@ -87,27 +93,32 @@
             <button id="send" class="primary send-btn" type="submit"><span class="send-label">发送</span><span class="send-spinner" aria-hidden="true" hidden></span></button>
           </div>
         </form>
-        <div id="quick-prompts" class="quick-prompts" aria-label="示例任务">
-          <button type="button" class="chip-btn" data-prompt="检索铝合金轻量化与碰撞安全相关的文献资料">文献检索 <span class="chip-note">已就绪</span></button>
-          <button type="button" class="chip-btn" data-prompt="给定 6061 铝合金成分与 T6 工艺，预测抗拉强度、屈服强度和伸长率">性能预测 <span class="chip-note">已就绪</span></button>
-          <button type="button" class="chip-btn" data-prompt="为新能源汽车电池壳体设计铝合金，兼顾强度与轻量化">电池壳体设计 <span class="chip-note">含待实现 Skill</span></button>
-        </div>
+        <details id="quick-prompts" class="quick-prompts">
+          <summary>示例任务</summary>
+          <div class="quick-prompts-list">
+            <button type="button" class="chip-btn" data-prompt="检索铝合金轻量化与碰撞安全相关的文献资料">文献检索 <span class="chip-note">现在可用</span></button>
+            <button type="button" class="chip-btn" data-prompt="给定 6061 铝合金成分与 T6 工艺，预测抗拉强度、屈服强度和伸长率">性能预测 <span class="chip-note">现在可用</span></button>
+            <button type="button" class="chip-btn" data-prompt="为新能源汽车电池壳体设计铝合金，兼顾强度与轻量化">电池壳体设计 <span class="chip-note">含即将支持的能力</span></button>
+          </div>
+        </details>
       </div>
     </main>
 
-    <aside id="skills-panel" class="skills-panel" aria-label="已注册 Skill">
+    <div id="skills-backdrop" class="skills-backdrop" hidden></div>
+    <aside id="skills-panel" class="skills-panel" aria-label="分析能力目录">
       <div class="panel-heading">
-        <h2>已注册 Skill <span id="skill-count" class="count"></span></h2>
+        <h2>分析能力 <span id="skill-count" class="count"></span></h2>
+        <button type="button" id="skills-close" class="icon-btn skills-close" aria-label="关闭能力目录">✕</button>
       </div>
       <div class="skill-tools">
         <div class="skill-search-wrap">
-          <input id="skill-search" type="search" placeholder="搜索名称或描述…" aria-label="搜索 Skill">
-          <button type="button" id="skill-clear" class="icon-btn skill-clear" aria-label="清空 Skill 筛选" hidden>✕</button>
+          <input id="skill-search" type="search" placeholder="搜索名称或描述…" aria-label="搜索分析能力">
+          <button type="button" id="skill-clear" class="icon-btn skill-clear" aria-label="清空筛选" hidden>✕</button>
         </div>
         <div class="filter-tabs" role="group" aria-label="按状态筛选">
           <button type="button" class="filter-tab" data-filter="all" aria-pressed="true">全部</button>
           <button type="button" class="filter-tab" data-filter="ready" aria-pressed="false">已就绪</button>
-          <button type="button" class="filter-tab" data-filter="planned" aria-pressed="false">待实现</button>
+          <button type="button" class="filter-tab" data-filter="planned" aria-pressed="false">即将支持</button>
         </div>
       </div>
       <div id="skill-list" class="skill-list"></div>
@@ -138,7 +149,7 @@
         <pre id="skill-output-schema" class="code-block"></pre>
       </details>
       <div class="modal-actions">
-        <button type="button" id="skill-use" class="ghost">在对话中引用此 Skill</button>
+        <button type="button" id="skill-use" class="ghost">在对话中引用此能力</button>
       </div>
     </div>
   </dialog>
@@ -194,9 +205,8 @@
   <dialog id="graph-dialog" class="graph-dialog" aria-labelledby="graph-title">
     <div class="graph-panel">
       <div class="graph-toolbar">
-        <div><h2 id="graph-title">材料知识图谱工作台</h2><p id="graph-status">正在连接 Neo4j…</p></div>
+        <div><h2 id="graph-title">材料知识图谱工作台</h2><p id="graph-status">选择生成范围后，可查看文献知识图谱。</p></div>
         <div class="graph-actions">
-          <button type="button" id="graph-refresh">刷新图谱</button>
           <button type="button" id="graph-close" class="secondary">关闭</button>
         </div>
       </div>
@@ -213,7 +223,7 @@
           <div class="graph-nav-head">
             <div>
               <h3>多视角领域知识导航</h3>
-              <p class="muted">通过宏观视角下钻到具体文献，点击绘制查看聚合知识网络。</p>
+              <p class="muted">按视角、方向和文献筛选后生成图谱。留空的筛选条件不限制范围。</p>
             </div>
           </div>
           <div class="graph-nav-steps">
@@ -230,12 +240,12 @@
           <div class="graph-nav-actions">
             <button type="button" id="nav-select-all" class="secondary" disabled>全选</button>
             <button type="button" id="nav-clear" class="secondary" disabled>清空选择</button>
-            <button type="button" id="nav-draw" class="primary" disabled>绘制聚合知识图谱</button>
+            <button type="button" id="nav-draw" class="primary">生成全部文献图谱</button>
             <span id="nav-feedback" class="feedback" role="status"></span>
           </div>
         </div>
         <div class="filter-row">
-          <label>搜索节点<input id="graph-search" placeholder="名称或 paper_id"></label>
+          <label>搜索节点<input id="graph-search" placeholder="当前图谱中的名称或文献 ID"></label>
           <label>文献<select id="graph-paper-filter"><option value="">全部文献</option></select></label>
           <label>节点类型<select id="graph-kind-filter"><option value="">全部类型</option></select></label>
           <label>关系类型<select id="graph-relation-filter"><option value="">全部关系</option></select></label>
@@ -245,7 +255,7 @@
         <div id="graph-legend" class="graph-legend" aria-label="节点类型图例"></div>
         <div class="graph-layout">
           <div id="graph-stage" class="graph-stage">
-            <canvas id="graph-canvas" aria-label="知识图谱节点关系图"></canvas>
+            <canvas id="graph-canvas" aria-label="知识图谱节点关系图，布局根据节点连边聚集"></canvas>
             <div id="graph-tooltip" class="graph-tooltip" hidden></div>
             <div id="graph-empty" class="graph-empty" hidden>知识图谱中还没有可显示的数据。</div>
           </div>
@@ -338,7 +348,8 @@
     <span id="toast-text"></span>
     <button type="button" id="toast-close" class="toast-close" aria-label="关闭提示">✕</button>
   </div>
-  <script src="/static/app.js?v=9"></script>
-  <script src="/static/workbench.js?v=9"></script>
+  <script src="/static/graph-layout.js"></script>
+  <script src="/static/app.js"></script>
+  <script src="/static/workbench.js"></script>
 </body>
 </html>
